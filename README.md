@@ -1,7 +1,7 @@
 # agent-bus
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Python: 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/zb-ss/agent-group-mcp/blob/main/LICENSE)
+[![Python: 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://github.com/zb-ss/agent-group-mcp/blob/main/pyproject.toml)
 
 Local MCP server + companion CLI that lets coding agents on one machine
 **exchange messages through a shared, persistent bus** — with full audit
@@ -44,14 +44,15 @@ each with an inbox of its own.
   - With an always-on dispatcher session, which you can talk to from your
     phone, it hands each decision to that session.
 
-  Alerts reach you by email. See
+  Alerts reach you as desktop notifications, and by email once you set
+  that up. See
   [Dispatching tasks](#dispatching-tasks-agent-bus-dispatch).
 - **Open-source friendly:** MIT, no telemetry, all state lives under
   `~/.claude-agent-bus/` (gitignored by default). Nothing leaves your
   machine unless you enable dispatch; see
   [Privacy & security](#privacy--security).
 
-> **Setting this up?** [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) is a
+> **Setting this up?** [`docs/AGENT_SETUP.md`](https://github.com/zb-ss/agent-group-mcp/blob/main/docs/AGENT_SETUP.md) is a
 > step-by-step install and configuration runbook, written so you can hand it
 > to a coding agent: *"set up agent-bus by following docs/AGENT_SETUP.md"*.
 > Every step says what output means it worked. This README explains how the
@@ -359,12 +360,13 @@ trip — so a human can drive the bus from any shell even when no Claude
 session is running.
 
 ```text
-agent-bus init [PATHS...] [--clients a,b] [--scan] [--apply] [--force] [--prefix STR] [--name NAME]
+agent-bus init [PATHS...] [--clients a,b] [--scan] [--apply] [--force] [--prefix STR] [--name NAME] [--bin-path PATH] [--json]
 agent-bus send BODY [--to NAME] [--thread ID] [--name NAME] [--json]
-agent-bus inbox [--name NAME] [--limit N] [--peek] [--json]
+agent-bus inbox [--name NAME] [--limit N] [--peek] [--short] [--json]
 agent-bus tail [-f] [--limit N] [--full] [--json]    # follow audit.log live
-agent-bus chat [--name NAME]                 # colored TUI
+agent-bus chat [--name NAME] [--repo REPO]   # colored TUI
 agent-bus agents [--json]
+agent-bus config show [--json]               # the effective config.json
 agent-bus forget NAME                        # remove stale agent from roster
 agent-bus forget --group REPO                # ... or every agent of a repo
 agent-bus wake-config {show,set,clear,test} [NAME] [COMMAND]   # your own wake commands
@@ -446,14 +448,15 @@ machine-readable output (shape stable across releases):
 agent-bus inbox --json
 agent-bus agents --json
 agent-bus status --json
-agent-bus tail --json | jq '.[] | select(.op=="send")'
+agent-bus tail --json | jq 'select(.op=="send")'
 ```
 
 Task dispatch has its own commands, described in
 [Dispatching tasks](#dispatching-tasks-agent-bus-dispatch):
 `dispatch run`, `dispatch status`, `dispatch approve`, `dispatch candidates`,
-`dispatch decide`, `dispatch drafts`, `dispatch decisions`, `dispatch github`,
-`dispatch install-timer` and `dispatch uninstall-timer`. `agent-bus quota
+`dispatch decide`, `dispatch drafts`, `dispatch incidents`, `dispatch scanner`,
+`dispatch decisions`, `dispatch github`, `dispatch install-timer` and
+`dispatch uninstall-timer`. `agent-bus quota
 record|show` feeds and shows quota-aware routing. The always-on dispatcher session has
 `dispatcher start|stop|status`, and `agent-bus resume` reopens an ended
 spawned session.
@@ -1386,7 +1389,7 @@ process or session id) keeps the state it reported, `done` included; the
 `name`, `group`, `client`, `label`, `state`, `reported_state`, `state_at`,
 `live`, `spawned`, `last_seen`, `topic`, `pending_count`, `repo_path`,
 `repo_id`, `work_dir`, `tmux_session`, `tmux_window`, `model`, `remote`,
-`links` and `resume`.
+`links`, `role` and `resume`.
 
 Under a spawned session that is no longer live, `agent-bus status` prints
 the line that reopens it (`resume: cd <folder> && claude --resume <label>`,
@@ -1560,7 +1563,7 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `defaults` | Per-project defaults: `client` (`claude`), `model`, `worktree`, `fetch`, `clone`, `remote` |
 | `types.<type>.action` | `spawn`, `notify` or `ignore` per type (`implementation` spawns, but only for repos in its `repos` list; `notice` only notifies) |
 | `types.<type>.repos` | Repo patterns the type may spawn for, matched against the repo id such as `github.com/example-org/*`; absent or `null`: every mapped repo, `[]`: none (`implementation`: `[]`, the others: absent) |
-| `types.<type>.playbook` | Playbook name for the type (same as the type); only a type whose action is `spawn` needs one |
+| `types.<type>.playbook` | Playbook name for the type; required when the action is `spawn` (the shipped spawn types name their own playbook) |
 | `types.<type>.resume_playbook` | Playbook sent to a live or resumed session instead of spawning (`follow-up-resume` for `follow-up`; none for the others) |
 | `rules` | Ordered classification rules, see below |
 | `sources.asana.enabled` | Turn the source on (`false`) |
@@ -2178,8 +2181,7 @@ inside working hours by default).
 
 **Working with a task-queue driver.** The source is read-only and agent-bus
 holds no queue of its own. It does not file, read or change the items of a
-separate task-queue driver, such as the autonomous driver of the workflow
-plugin, and it needs no write access to GitHub. To hand an issue over, point
+separate task-queue driver, and it needs no write access to GitHub. To hand an issue over, point
 `projects.<slug>.playbooks` at a private template in `dispatch.templates_dir`
 whose instructions tell the spawned session to run its own workflow command,
 or to file the task in its queue. Such a template must pass the issue text on
@@ -2768,7 +2770,7 @@ The files `agent-bus init` writes contain absolute paths to a `pipx` venv,
 so they do not travel. If you sync dotfiles or repositories between
 machines, run `agent-bus init` on each one rather than syncing its output,
 and keep the generated files out of git (see the list in
-[`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md#7-keep-the-wiring-out-of-git)).
+[`docs/AGENT_SETUP.md`](https://github.com/zb-ss/agent-group-mcp/blob/main/docs/AGENT_SETUP.md#7-keep-the-wiring-out-of-git)).
 
 One trap is worth calling out. If you sync a **user-level** client config
 that invokes `agent-bus` — a global MCP server entry or a global hook —

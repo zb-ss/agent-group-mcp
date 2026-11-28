@@ -3,6 +3,147 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
+## 0.8.0
+
+agent-bus can now start, track and resume agent sessions, and an optional
+dispatch layer starts them for due work: tasks from Asana or GitHub,
+messages from Slack or a local mail folder, and alerts that need an
+incident session. Everything new is opt-in. With an unchanged config the
+bus behaves as in 0.7.2, plus the new commands.
+
+### Added
+
+- **Spawning sessions.** `agent-bus spawn` starts Claude Code, Codex,
+  Antigravity CLI or OpenCode in its own tmux window, with a prompt file as
+  the first message.
+  - Per-client command templates come from `config.json`, merged over the
+    packaged defaults.
+  - `--worktree <ref>` starts the session in a detached worktree at
+    `<clone>/.worktrees/<label>`, hidden from git. Folder trust, the repo's
+    wiring and per-client `worktree_links` (Claude Code project memory by
+    default, as relative links) are carried over; agy gets copies of its
+    workspace plugin files.
+  - `--clone` clones a missing repository; without it, spawn prints the
+    `git clone` command and suggests `repos.roots`.
+  - Remote Control is on by default where the client supports it
+    (`--no-remote` turns it off), and a spawned Claude Code session reports
+    its Remote Control link.
+  - `spawn.max_sessions` (10) is a hard cap (exit 4), `--dry-run` writes
+    nothing, and a tmux failure rolls back what the spawn wrote.
+- **Session state and status.**
+  - Sessions report `working`, `waiting` and `done` through
+    `set_session(state=...)`; the prompt and stop hooks and mail wakes keep
+    it current. A spawned session proves itself with a per-spawn token
+    (`AGENT_BUS_SPAWN_TOKEN`), however late it joins.
+  - `set_session(links=[...])` attaches up to 8 http/https links, shown by
+    `whoami`, `list_agents` and `status`.
+  - `agent-bus status [--all] [--json]` lists sessions per repo with
+    client, state, last seen and tmux location, and a resume command under
+    an ended spawned session.
+  - `agent-bus resume` reopens an ended spawned session by name.
+- **Repo identity** by normalised git remote URL (`host/path`), stored next
+  to the existing group names, which do not change. `--repo` accepts an
+  alias, an id, a URL or an id suffix, and `repos.roots` names the folders
+  to find clones in.
+- **`agent-bus dispatch`** (off by default, standard library only): a
+  timer-driven runner that reads due work, classifies it with ordered rules,
+  and starts or reports a session with a playbook prompt.
+  - **Task sources:** Asana (incomplete tasks assigned to you, with their
+    sections and newest comment) and GitHub (open issues and pull requests
+    of watched repositories, managed with `dispatch github add|remove|list`).
+    A GitHub item from an author outside `trusted_authors` only notifies.
+  - **Message sources:** Slack (mentions, plus per-channel rules on bots,
+    users, text and `<!channel>`) and Maildir (a local mail folder synced by
+    a tool such as mbsync). A source type can run as several instances,
+    each on its own schedule.
+  - **Playbooks:** packaged prompt templates (refinement, implementation,
+    follow-up, dispatcher, scanner, incident) with an untrusted-data block.
+    A private template folder overrides them by name.
+  - **Follow-ups:** a new comment messages the live session, resumes an
+    ended one (transcripts up to `dispatch.resume_max_transcript_mb`, 20)
+    or starts a new one.
+  - **Limits:** `dispatch.soft_limit` (6) holds new spawns until
+    `dispatch approve`; `dispatch.max_spawns_per_run` (4).
+  - **Cleanup:** a dispatched worktree is removed with a plain
+    `git worktree remove` once its branch is merged, the tree is clean and
+    pushed, and its session is not active. `dispatch.window_cleanup` (off by
+    default) closes the tmux window of a finished session that sits idle at
+    its prompt; every client ships an idle-prompt pattern, and a window
+    whose state is unclear is kept.
+  - **Notifications** on session state changes and failed spawns: log,
+    macOS, Linux (`notify-send`) and email (TLS only, with an HTML part that
+    shows links). Alerts stay thin: names, states and links, never task or
+    message text.
+  - **Timer:** `dispatch install-timer|uninstall-timer` writes a launchd
+    plist or systemd user units and loads them only with `--load`;
+    `dispatch.timer.always` polls around the clock.
+  - `dispatch status`, `dispatch decisions`, and `dispatch run --dry-run`,
+    which makes read-only requests and changes nothing.
+- **Dispatcher session.** `agent-bus dispatcher start|stop|status` keeps an
+  always-on session you talk to. Its messages carry `[verified dispatcher]`,
+  backed by a token only its window holds. With triage on, spawn candidates
+  go to the dispatcher, which answers with `dispatch candidates` and
+  `dispatch decide`; without one, the rules decide as before.
+- **Scanner and drafts.** A model run without tools (OpenCode by default,
+  in an empty folder with a filtered environment) triages messages into
+  ignore, reply, owner or escalate. Replies become drafts, handled with
+  `dispatch drafts list|show|edit|approve|discard|reset`. Approval posts a
+  Slack thread reply or places an email in the Maildir `Drafts` folder;
+  email is never sent. `dispatch scanner check` re-runs the no-tools canary.
+- **Incident response.** A `respond` rule, which must name a bot or user
+  author, starts an incident session with a packaged playbook: investigate,
+  apply only reversible fixes, ask through the dispatcher for anything else,
+  and write a report that becomes a draft. Spawns are limited per hour;
+  `dispatch incidents list|close`.
+- **Routing.** An optional scoring policy picks client and model per task.
+  `dispatch.routing.quota` weighs remaining subscription quota:
+  `agent-bus quota record` stores the usage a status line reports, Codex
+  usage comes from its local session logs, and `agent-bus quota show`
+  displays both. An optional local decision model runs in shadow mode.
+- `agent-bus config show` prints the effective config.
+
+### Changed
+
+- `agent-bus init` for Claude Code also enables the server in the untracked
+  `.claude/settings.local.json`, so a newly wired repository starts it
+  without an approval prompt. Codex wiring passes `AGENT_BUS_SPAWN_TOKEN`
+  through to the server.
+- The package license metadata is now an SPDX expression (`MIT`).
+
+### Security
+
+- Task, comment and message text is untrusted data. It never reaches a
+  command line: only a slug of a title appears in a session label, and the
+  rest goes into the prompt file inside an untrusted-data block, flattened
+  so it cannot add lines or forge the markers.
+- Tokens and passwords are read from environment variables, or from a
+  `0600` env file for timer runs, named in the config. They never enter the
+  config, logs, the databases, prompts, errors or alerts, and a token with
+  whitespace or control characters is refused. Sources only read, and the
+  network ones use https without following redirects; a reply is written
+  only when you or the verified dispatcher approve its draft.
+- Only the verified dispatcher, or your own interactive shell after a typed
+  `yes`, can change or approve a draft; refused attempts are logged.
+- The dispatcher token reaches only its own window (a `0600` file read and
+  deleted at launch), never argv. The bus stores its sha256 and revokes it
+  on `dispatcher stop`; a forged `[verified dispatcher]` mark is removed.
+- Spawn refuses names, models and prompt files that start with `-`,
+  ambiguous repo URLs and unsafe clone folder names, and passes `--` before
+  the arguments of `git clone` and `git worktree add`.
+
+### Upgrading
+
+- The bus database migrates on first use (schema 1004 to 1008, additive:
+  session state and links, repos, spawns, dispatcher authorities), and a
+  `bus.db.pre-migrate-<version>` copy is kept next to it. Wiring written by
+  0.7.x keeps working.
+- Run `agent-bus init` again with your usual paths and `--clients` (setup
+  guide, section 15), then restart long-running clients to get state
+  reporting.
+- Dispatch keeps its own owner-only `dispatch.db`, created by the first real
+  run.
+- No new dependencies; Python 3.11 or newer, as before.
+
 ## 0.7.2
 
 Idle Antigravity CLI sessions are now woken natively as well, so every
