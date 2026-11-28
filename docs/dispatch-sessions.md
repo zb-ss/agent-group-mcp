@@ -1,0 +1,134 @@
+# Dispatched sessions: limits, follow-ups and cleanup
+
+_Part of the [agent-bus documentation](../README.md#documentation)._
+
+## State and limits
+
+State lives in `dispatch.db` beside the bus database (it follows
+`AGENT_BUS_DB`), with its own migrations; the bus database is untouched.
+`dispatch status` lists every known task with its type, outcome, session
+address and that session's current state. A session that renamed itself is
+shown under its new name. Below a spawned session it prints the command that
+reopens it (`resume: cd <folder> && claude --resume <label>`, from the
+client's `spawn.clients.<client>.resume`); `--json` gives the same as
+`resume`, and `current_session` for the current name. Follow-ups reuse the
+label, so Claude Code may show a picker filtered to that name.
+
+- A task is only seen while it is inside the due window, so follow-up only works on tasks still due today or overdue (or within `lookahead_days`).
+- Runs stop starting sessions at `dispatch.max_spawns_per_run` or when `spawn.max_sessions` is reached.
+
+### Limits
+
+Three limits apply, all configurable: the soft limit `dispatch.soft_limit`
+(default 6 running sessions), the hard limit `spawn.max_sessions` (default
+10) and `dispatch.max_spawns_per_run` (default 4 new sessions per run). At or
+above the soft limit a spawn or resume is not started: the decision is
+`held` (`would_hold` in a dry run) and one `needs_approval` alert is sent.
+The task is retried on later runs and starts as soon as the count drops
+below the limit, or after you run `agent-bus dispatch approve <task-id>`,
+which lets the next run start it (the hard limit still applies).
+`dispatch status` lists held tasks. The hard and per-run limits skip the
+task until a later run. `soft_limit: null` turns the hold off.
+
+### Follow-ups
+
+A new comment on a handled task triggers a follow-up. It reuses the task's
+existing session when it can:
+
+- A session that is still live gets the follow-up as a bus message from
+  `dispatch.bus_sender` (result `messaged`); nothing is spawned.
+- An ended session is resumed in a new tmux window in its own folder
+  (result `resumed`), with the follow-up prompt, when its transcript is at
+  most `dispatch.resume_max_transcript_mb` MB. A resume counts against the
+  limits like a spawn.
+- When the transcript is larger, no resumable session is found, the work
+  folder is gone, or the client has no `resume_prompt` and `transcripts`
+  templates, a new session starts and its prompt tells it to read the
+  handoff channel of the task first. The decision reason says why it was
+  not resumed.
+
+Only clients with `resume_prompt` and `transcripts` templates can be
+resumed; by default that is Claude Code. A follow-up still needs the task to
+be inside the due window.
+
+### Closing finished windows
+
+A session that reported `done` leaves its tmux window open (with a login
+shell after the client exits). `dispatch.window_cleanup` can close such
+windows. It is off by default (`enabled: false`); `idle_minutes` (default
+`240`) is how long the session must have been `done`, and `max_per_run`
+(default `5`) caps the windows closed in one run. A run closes a window only
+when every one of these holds, and otherwise keeps it:
+
+- dispatch started the session, it is still live and reports `done`, and it has reported `done` for at least `idle_minutes`;
+- the window is the only one of its name, has a single pane and is not the active window of an attached tmux session;
+- the client has an `idle_prompt` and the last `tail_lines` lines of the pane, above its blank padding (blank rows and rows with only colour codes are skipped first), match its `pattern`, so the client sits at an empty prompt: a prompt that holds unsent input does not match, and neither does a pane that cannot be read;
+- the session did not change state while the check ran.
+
+A session that is waiting, working, starting or running is never touched.
+Every client ships an `idle_prompt`, taken from its own prompt in the
+default theme (Claude Code, Codex 0.172, agy 1.5.18, opencode 2.4.2):
+
+- Claude Code and Codex: the prompt sign (`❯`, `›`) alone or followed by
+  the dimmed suggestion it shows while empty;
+- agy: the `>` line between the two rules of the input box, empty or with
+  its grey mode hint;
+- opencode: an input box whose rows are all blank (`escapes` is `false`
+  here, so the pattern reads plain text).
+
+A prompt that looks different (another theme or version, a dialog, stale
+rows after the window shrank) does not match, so the window is kept. Set
+`spawn.clients.<client>.idle_prompt` to a pattern of your own, with
+`escapes` telling whether the capture keeps colour codes, or to `null` to
+never close that client's windows. Pane text is only matched, never
+stored or logged. `run --dry-run` closes nothing and reports `would_close`.
+A closed window is logged (`dispatch decisions --event window_closed`); the
+session keeps its row, and both status commands still print its resume line.
+
+### Worktree cleanup
+
+Each run removes a dispatched worktree when all of these hold: it is a
+linked worktree of the clone (not the clone itself), it has a branch checked
+out, that branch has moved from the commit the worktree started at (recorded
+at spawn), the branch is merged into the project's `worktree` base ref, the
+session is neither live nor active, `git status --porcelain` is empty, and
+every commit is on the remote (`git rev-list --count HEAD --not
+--remotes=<remote>` is 0). The removal is a plain `git worktree remove`,
+never forced, so git refuses on anything it does not like. It is recorded,
+and a `worktree_removed` alert is sent. The branch and the client's own
+session files are left alone. `dispatch.worktree_cleanup.enabled: false`
+turns the step off; `run --dry-run` reports `would_remove` and the reason
+for each worktree it keeps.
+
+- Detached worktrees (the read-only ones a refinement gets, with no branch)
+  are never removed automatically, because a follow-up resumes in that
+  folder. Remove them by hand with `git worktree remove <path>`.
+- A branch still at its starting commit is kept (`branch <name> has no
+  commits of its own`): a session that cut a branch but has not committed
+  yet keeps its folder. A task recorded without a start commit (dispatched
+  before start commits were recorded, or one whose base could not be
+  resolved) is kept too (`start commit unknown`).
+- A merge is detected by ancestry, or, when the branch is not an ancestor,
+  by every branch commit having a patch-equivalent commit in the base ref
+  (`git cherry`). That covers merge commits, rebase merges and squashes of a
+  single commit. A squash of several commits is not detected: the worktree is
+  kept and you remove it by hand.
+
+## Alerts
+
+Message events use the same notifiers as tasks. The events are
+`message` (a `notify` rule matched), `draft_ready`, `needs_owner`,
+`incident_opened`, `incident_closed` and `incident_report`. An alert carries
+only the source name, a state, the rule name (and the draft id) and a link.
+It never carries message text, a subject or a sender. A config that sets
+`dispatch.notify_on` itself must list these events too, or they are not sent.
+
+## Resuming a spawned session
+
+```bash
+agent-bus resume ADDRESS --prompt-file FILE [--model M] [--no-remote] [--dry-run] [--json]
+```
+
+Reopens an ended spawned session in its own folder, in any repo, with the
+file as its next message. The client must have `resume_prompt` and
+`transcripts` templates.

@@ -167,10 +167,10 @@ def test_id_recheck_seconds_is_a_number(bus_paths):
         config.load()
 
 
-def test_readme_default_block_is_the_shipped_file():
+def test_documented_default_block_is_the_shipped_file():
     from pathlib import Path
 
-    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    readme = (Path(__file__).resolve().parent.parent / "docs" / "configuration.md").read_text(encoding="utf-8")
     shipped = json.dumps(config.defaults(), sort_keys=True)
     blocks = [b.split("```", 1)[0] for b in readme.split("```json\n")[1:]]
     assert any(

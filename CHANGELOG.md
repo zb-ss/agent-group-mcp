@@ -108,6 +108,9 @@ bus behaves as in 0.7.2, plus the new commands.
   `.claude/settings.local.json`, so a newly wired repository starts it
   without an approval prompt. Codex wiring passes `AGENT_BUS_SPAWN_TOKEN`
   through to the server.
+- The README is now a short overview with a quick start, a prompt to hand
+  the setup to your agent, and a map of the documentation, which moved into
+  topic pages under `docs/`.
 - The package license metadata is now an SPDX expression (`MIT`).
 
 ### Security
