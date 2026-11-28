@@ -62,6 +62,10 @@ the project entry takes the same options as an Asana project (`client`,
 }
 ```
 
+The `review-wanted` rule matches only pull requests by a trusted author:
+`review_requested`, `draft` and `failing_checks` never match an item whose
+author is not in `trusted_authors`.
+
 **Rules.** `sources.github.rules` is an ordered list; the first rule that
 matches an item wins, and an item that matches none, or whose rule has the
 type `ignore`, produces no task. All conditions of a rule must hold:
@@ -87,7 +91,7 @@ with `kind: issue`.
 
 - `notice` (action `notify`) sends one alert for the item and does nothing else.
 - A spawn type (`refinement`, `implementation`, your own) starts a session with that type's playbook, or with the one named in `projects.<slug>.playbooks` for this repository, under the usual limits and the type's `repos` list. With triage on and a running dispatcher, spawn types go to the dispatcher first, as candidates.
-- A new comment by a trusted author on an item already handled becomes a follow-up through the `dispatch.rules` entry with `new_comment: true` (the shipped `follow-up` rule): it messages the live session, resumes an ended one or starts a new one, as in *Follow-ups*.
+- A new comment by a trusted author on an item already handled becomes a follow-up, but only for an item handled as refinement or follow-up (the shipped rule's `handled_as`), through the `dispatch.rules` entry with `new_comment: true` (the shipped `follow-up` rule): it messages the live session, resumes an ended one or starts a new one, as in *Follow-ups*.
 - `dispatch.rules` are tried before the source's rule, so a `title` rule there applies to GitHub items; `section` rules do not, as an item has no section.
 
 **The author gate.** `sources.github.trusted_authors` (empty by default)
@@ -117,8 +121,9 @@ sends only the summary.
 A change to `trusted_authors` takes effect on the next run, in both
 directions. When you add an author, their open items without a session are
 handled like new ones, which can mean one more alert per item. When you
-remove one, their items show as `(untrusted author)` in prompts, alerts and
-`dispatch status`, also when a session exists, and they never resume or
+remove one, their items show as `(untrusted author)` instead of the title in the
+dispatcher's task lists, the `dispatch run` lines and `dispatch status`, also
+when a session exists (alerts keep the cleaned title), and they never resume or
 message a session again.
 
 **Untrusted text.** The source reads structured fields only: the title, the
@@ -140,7 +145,9 @@ the next. A repository that runs out is reported as `github: owner/name:
 call budget reached`, and the other repositories are still read. A repository that answers an HTTP
 error is reported in the run errors by its slug, and the other repositories
 are still read. `schedule` is as for the other sources (every 15 minutes
-inside working hours by default).
+by default). GitHub is a task source, so it is read only inside
+`dispatch.working_hours`, whatever `schedule` or `timer.always` say; widen
+`working_hours` to watch longer.
 
 | Key | Meaning (default) |
 | --- | --- |

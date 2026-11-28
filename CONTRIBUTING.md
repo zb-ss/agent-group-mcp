@@ -2,7 +2,7 @@
 
 _Part of the [agent-bus documentation](README.md#documentation)._
 
-PRs welcome. The codebase is small and intentionally stays that way.
+PRs welcome. The codebase stays as lean as it can.
 
 - Install for development: `pip install -e ".[dev]"` (use a venv).
 - Run the test suite: `pytest`.
@@ -14,7 +14,7 @@ PRs welcome. The codebase is small and intentionally stays that way.
   new tests so they never touch a developer's real bus.
 - Never commit personal data, real agent names tied to private projects,
   or absolute filesystem paths. The `.gitignore` already excludes
-  `*.db`, `audit.log`, `chat_history`, and `.claude-agent-bus/`.
+  `*.db`, `audit.log` and `.claude-agent-bus/`.
 
 ## Running the tests
 
@@ -42,7 +42,9 @@ The suite covers:
 - config: shipped defaults, deep merge of a user file, unreadable or malformed files
 - repo identity: URL normalisation (ssh, https, ports, host aliases), resolving a repo from the roster and from scanned roots
 - spawn: command rendering per client, the tmux calls (with a stand-in `tmux`), the cap, cloning, worktrees and their carried-over files, dry runs, registration on the bus
-- dispatch: the Asana source, rules, playbooks, state file, notifiers and timer files, driven with fake HTTP, SMTP, tmux and timers (no network)
+- dispatch: the Asana, GitHub, Slack and Maildir sources, rules, playbooks, state file, notifiers, timer files, the runner and its settings, driven with fake HTTP, SMTP, tmux and timers (no network)
+- the scanner, reviewed drafts, incident sessions, and window and worktree cleanup
+- quota recording and quota-aware routing
 - authority: token hashing and revocation, verified and forged marks in hook output and `read_inbox`, the audit role, token secrecy in spawn commands and the database, and the dispatcher's start, stop and status
 - dispatch triage: candidates, decisions, fallbacks and dry runs, approvals through the dispatcher, unmapped repos, implementation repo patterns, routing policy and the decision model in shadow and active mode (fake HTTP, no Ollama), and `agent-bus resume`
 - state reporting: `set_session(state=...)`, the hooks' `working` / `waiting`, and renames carrying the state

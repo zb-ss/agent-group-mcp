@@ -14,7 +14,7 @@ client's `spawn.clients.<client>.resume`); `--json` gives the same as
 `resume`, and `current_session` for the current name. Follow-ups reuse the
 label, so Claude Code may show a picker filtered to that name.
 
-- A task is only seen while it is inside the due window, so follow-up only works on tasks still due today or overdue (or within `lookahead_days`).
+- An Asana task is only seen while it is inside the due window, so follow-up only works on Asana tasks still due today or overdue (or within `lookahead_days`). The window does not limit other sources.
 - Runs stop starting sessions at `dispatch.max_spawns_per_run` or when `spawn.max_sessions` is reached.
 
 ### Limits
@@ -42,14 +42,14 @@ existing session when it can:
   most `dispatch.resume_max_transcript_mb` MB. A resume counts against the
   limits like a spawn.
 - When the transcript is larger, no resumable session is found, the work
-  folder is gone, or the client has no `resume_prompt` and `transcripts`
-  templates, a new session starts and its prompt tells it to read the
+  folder is gone, or the client cannot be resumed by name, a new session starts and its prompt tells it to read the
   handoff channel of the task first. The decision reason says why it was
   not resumed.
 
-Only clients with `resume_prompt` and `transcripts` templates can be
-resumed; by default that is Claude Code. A follow-up still needs the task to
-be inside the due window.
+Only Claude Code can be resumed by name: it is the only client with a
+transcript finder. Setting `resume_prompt` or `transcripts` for another
+client has no effect. For Asana, a follow-up still needs the task to be
+inside the due window.
 
 ### Closing finished windows
 
@@ -61,6 +61,8 @@ windows. It is off by default (`enabled: false`); `idle_minutes` (default
 when every one of these holds, and otherwise keeps it:
 
 - dispatch started the session, it is still live and reports `done`, and it has reported `done` for at least `idle_minutes`;
+- the session is not the dispatcher, has no unread mail, and has no follow-up waiting for an answer;
+- the session was not messaged, resumed or spawned in this run;
 - the window is the only one of its name, has a single pane and is not the active window of an attached tmux session;
 - the client has an `idle_prompt` and the last `tail_lines` lines of the pane, above its blank padding (blank rows and rows with only colour codes are skipped first), match its `pattern`, so the client sits at an empty prompt: a prompt that holds unsent input does not match, and neither does a pane that cannot be read;
 - the session did not change state while the check ran.
@@ -96,7 +98,9 @@ every commit is on the remote (`git rev-list --count HEAD --not
 --remotes=<remote>` is 0). The removal is a plain `git worktree remove`,
 never forced, so git refuses on anything it does not like. It is recorded,
 and a `worktree_removed` alert is sent. The branch and the client's own
-session files are left alone. `dispatch.worktree_cleanup.enabled: false`
+session files are left alone. For an Antigravity CLI session with
+`worktree_trust` on, removing the worktree also drops its path from agy's
+trusted folders. `dispatch.worktree_cleanup.enabled: false`
 turns the step off; `run --dry-run` reports `would_remove` and the reason
 for each worktree it keeps.
 
@@ -105,8 +109,7 @@ for each worktree it keeps.
   folder. Remove them by hand with `git worktree remove <path>`.
 - A branch still at its starting commit is kept (`branch <name> has no
   commits of its own`): a session that cut a branch but has not committed
-  yet keeps its folder. A task recorded without a start commit (dispatched
-  before start commits were recorded, or one whose base could not be
+  yet keeps its folder. A task recorded without a start commit (or one whose base could not be
   resolved) is kept too (`start commit unknown`).
 - A merge is detected by ancestry, or, when the branch is not an ancestor,
   by every branch commit having a patch-equivalent commit in the base ref

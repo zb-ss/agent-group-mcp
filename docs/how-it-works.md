@@ -6,8 +6,9 @@ _Part of the [agent-bus documentation](../README.md#documentation)._
 
 - **Language:** Python 3.11+
 - **MCP transport:** stdio. Each `claude` spawns its own MCP subprocess.
-  No long-lived daemon, no port management. Waking an idle session takes
-  one small background hook process per session, which ends with it.
+  No long-lived daemon, no port management. Waking an idle Claude Code or
+  opencode session takes one small background hook process per session,
+  which ends with it. Codex and agy sessions are woken by the sender.
 - **SDK:** official `mcp` Python package (FastMCP).
 - **Storage:** SQLite at `$AGENT_BUS_DB`
   (default `~/.claude-agent-bus/bus.db`), WAL mode + `synchronous=NORMAL`.
@@ -71,10 +72,10 @@ All tools are auto-attributed to the server's identity.
 
 | Tool                                         | Returns                                                                                                                                |
 | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `whoami()`                                   | `{name, group, client, client_address, session, instance, topic, state, state_at, repo_path, registered_at, last_seen, mcp_client, group_members, warnings}` |
-| `list_agents(group=None)`                    | `[{name, kind, group, client, topic, state, state_at, repo_path, last_seen, pending_count, live}, …]`; pass a bare repo name as `group` to see one repo; `kind` is `session`, `client` or `agent`, and `live` says whether a running server holds a session |
+| `whoami()`                                   | `{name, group, client, client_address, session, instance, topic, state, state_at, links, repo_path, registered_at, last_seen, mcp_client, group_members, warnings}` |
+| `list_agents(group=None)`                    | `[{name, kind, group, client, topic, state, state_at, links, repo_path, last_seen, pending_count, live}, …]`; pass a bare repo name as `group` to see one repo; `kind` is `session`, `client` or `agent`, and `live` says whether a running server holds a session |
 | `send_message(to, body, thread_id=None)`     | `{to, kind, message_ids, recipients, thread_id, sent_at}`, plus `message_id` when exactly one agent received it and `note` when no running session is there to read it |
-| `read_inbox(mark_read=True, limit=50)`       | Unread messages for this session — its own, plus any sent to its client address that no other session took — oldest first: `[{message_id, from, to, addressed_to, kind, claimed_by, body, sent_at, thread_id, read_at, delivered_at}]` |
+| `read_inbox(mark_read=True, limit=50)`       | Unread messages for this session — its own, plus any sent to its client address that no other session took — oldest first: `[{message_id, from, to, addressed_to, kind, claimed_by, body, sent_at, thread_id, read_at, delivered_at, authority}]`; `authority` is `dispatcher` for a verified dispatcher message |
 | `set_session(label=None, topic=None, state=None, links=None)` | Renames this session to `<repo>/<client>-<label>` and/or sets the topic shown in `list_agents`, and/or reports its state (`working`, `waiting` or `done`; anything else is rejected), and/or attaches links (a list of `{label, url}` objects, at most 8, `http` or `https` only, each URL at most 2048 characters without whitespace; the list replaces the previous one, `[]` clears it, omitting it leaves it unchanged): `{name, client_address, topic, state, links}`. `whoami`, `list_agents` and `agent-bus status --json` show the links |
 | `read_thread(thread_id, limit=100)`          | Full conversation across participants, ordered by `sent_at`.                                                                           |
 | `tail_audit(limit=50)`                       | Last N audit-log entries (any agent).                                                                                                  |
@@ -207,30 +208,25 @@ Claude replies with `send_message(to="alpha", body="hey alpha, beta here", threa
 
 ```text
 $ agent-bus chat
-agent-bus chat: connected as 'human' (default target *).
-[human → *] hello both
-[chat] broadcast → alpha, beta (2 msg)
-
-<alpha → human> [thread …] hi everyone, alpha here
-[human → *] @alpha thanks for the ping!
-[chat] sent → alpha (id 7c2a…)
 ```
+
+It prints a banner with the name it joined as and the default target, and
+`/help` lists the commands. The human types `hello both`, and each message
+is shown as a block with sender, target, thread and text. A broadcast is
+labelled with its number of recipients. The replies from alpha and beta
+arrive in the same view.
 
 All three participants see each other's messages and can chain replies
 on the same `thread_id`.
 
-## Out of scope (future work)
+## Out of scope
 
-- **Online / cross-machine mode.** A Streamable HTTP MCP transport
-  (`mcp.run_streamable_http_async()` — the successor to SSE) would
-  let agents on different machines join one bus, expose a web/mobile
-  UI for the human, and accept webhooks from external integrations as
-  first-class senders. Not yet built; the SQLite + stdio design is
-  intentional for now to keep the install lightweight and the trust
-  story simple. `wake.json` is forward-compatible — wake commands
-  fire from wherever `send_message` runs, so an HTTP mode later
-  reuses the same config.
-- Authentication (local-only, single-user assumed).
+- Not built: a bus across machines. Other devices reach spawned sessions and
+  the dispatcher through the clients' Remote Control, and `agent-bus
+  dispatch` polls Asana, GitHub, Slack and Maildir.
+- Authentication of senders (the bus is local and single-user); only the
+  dispatcher's sends are verified, see
+  [dispatcher.md](dispatcher.md#authority).
 - Message expiry / log rotation.
 - Synchronous request/reply within a single tool call (would require
   the peer's session to be actively running).

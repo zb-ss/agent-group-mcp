@@ -25,7 +25,7 @@ agent-bus dispatcher status [--json]
 - The first launch in the new folder shows the client's folder-trust prompt.
   Attach to the tmux window and answer it once.
 - With `dispatch.dispatcher.remote` (default on) and a client that has a
-  `remote` fragment (Claude Code by default), Remote Control is on, so you
+  `remote` fragment (Claude Code and Antigravity CLI by default), Remote Control is on, so you
   can reach the session from the client's phone app.
 - `dispatch.dispatcher.client` picks another client, any entry of
   `spawn.clients`.
@@ -85,7 +85,9 @@ ready for work, and tasks of unmapped projects (below).
   `start` forces a new session, `resume` reaches the existing session by
   message or resume as in *Follow-ups*, `skip` marks the task handled with
   the `--reason`, and `ask` keeps it pending (the dispatcher asks you).
-  `--client` and `--model` (which needs `--client`) win over routing.
+  `--client` and `--model` (which needs `--client`) win over routing; the
+  client must be named in both `dispatch.routing.clients` and
+  `spawn.clients`.
   `--repo` names the repo of a task from an unmapped project. `--clone`
   (with `start` or `resume`) lets the next spawn clone the repository when no
   local clone exists, as `spawn --clone` does. The next run carries the
@@ -104,7 +106,7 @@ ready for work, and tasks of unmapped projects (below).
   `github.com/example-org/*`). While it is non-empty and a dispatcher runs,
   tasks of projects not in `projects` become candidates, and the
   dispatcher's `decide --repo` must name a repo matching a pattern.
-  Otherwise such tasks are dropped as before.
+  Otherwise such tasks are dropped.
 
 ## Implementation tasks
 
@@ -145,7 +147,7 @@ default; the project's static `client` and `model` apply then. With
 4. The static client and model when no client is available.
 
 A resumed or messaged session keeps the client it was started with, even
-when routing would now choose another. `opencode` is not routed to.
+when routing would now choose another. `opencode` is not routed to only because the shipped `routing.clients` lists `claude`, `codex` and `agy`; add `opencode` there to route to it.
 
 ### Quota
 
@@ -185,7 +187,7 @@ that the window counts as exhausted and the factor is `exhausted_factor`,
 or `reset_soon_factor` when it resets within `reset_soon_minutes`. The
 lowest factor of a client's windows applies. A dispatcher decision and a
 routing override still win over the weighted scores, and the soft limit
-(`dispatch.soft_limit`) holds as before. `agent-bus quota show [--json]`
+(`dispatch.soft_limit`) still holds. `agent-bus quota show [--json]`
 prints each client's reader, the age of its reading, its windows and the
 factor.
 

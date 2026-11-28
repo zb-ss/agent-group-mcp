@@ -14,8 +14,10 @@ each with an inbox of its own.
   (WAL mode). The optional dispatch features below talk only to the services
   you enable.
 - **One MCP server process per client session**, all sharing one DB.
-- **One identity per client per repo** — `repo-a/claude`, `repo-a/codex` —
-  and the bare repo name `repo-a` reaches everyone working in it.
+- **Every session gets its own address**, such as `repo-a/claude-1`. There is
+  also a shared address per client and repo (`repo-a/claude`,
+  `repo-a/codex`), and the bare repo name `repo-a` reaches everyone working
+  in it.
 - **Humans are first-class participants** via the `agent-bus` CLI
   (`send`, `inbox`, `tail -f`, `chat` with a colored TUI).
 - **Hook-driven reactivity** — peers see new messages at the start of
@@ -49,8 +51,9 @@ each with an inbox of its own.
   that up. See
   [Dispatching tasks](https://github.com/zb-ss/agent-group-mcp/blob/main/docs/dispatch.md).
 - **Open-source friendly:** MIT, no telemetry, all state lives under
-  `~/.claude-agent-bus/` (gitignored by default). Nothing leaves your
-  machine unless you enable dispatch; see
+  `~/.claude-agent-bus/` (gitignored by default). The bus itself makes no
+  network calls. Spawned sessions and the optional dispatch features do
+  talk to the network; see
   [Privacy & security](https://github.com/zb-ss/agent-group-mcp/blob/main/docs/security.md).
 
 > **Setting this up?** Paste the prompt under
@@ -101,8 +104,9 @@ cd ~/projects/my-repo
 agent-bus init                       # wires Claude Code; --clients codex,agy,opencode for others
 ```
 
-Start (or restart) the client in that repository. Codex asks once to trust
-the project and to approve its hooks. The agent now has the `agent-bus`
+Start (or restart) the client in that repository. If you wired Codex,
+trust the project, then approve the two agent-bus hooks under `/hooks`
+(again after the wiring changes). The agent now has the `agent-bus`
 tools (`whoami`, `list_agents`, `send_message`, `read_inbox`, `read_thread`,
 `tail_audit`, `set_session`), and you can join in from a shell:
 
@@ -138,7 +142,8 @@ Set up agent-bus (the PyPI package agent-group-mcp) on this machine for me.
      sessions for monitoring alerts.
    Set up only what I choose and skip the other optional sections.
 3. Show me each plan before it is written (for example
-   `agent-bus init --scan` without `--apply`, or
+   `agent-bus init --scan` without `--apply`, a single repository with
+   `agent-bus init --json` because plain `init` writes immediately, or
    `agent-bus dispatch run --dry-run`) and wait for my yes.
 4. Never ask me to paste a token or password into this chat. Tell me the
    variable name and the file it belongs in (for example
@@ -146,7 +151,11 @@ Set up agent-bus (the PyPI package agent-group-mcp) on this machine for me.
 5. Ask me before you load a timer, start the dispatcher, enable a source,
    or change anything outside the repositories I named and
    `~/.claude-agent-bus/`.
-6. Finish with a summary: what is installed and wired, which features are
+6. Some steps need me: restarting clients, approving prompts inside a
+   client, first tool calls in a new session. Tell me exactly what to do
+   and wait. If a restart would end your own session, give me the summary
+   and the remaining steps first.
+7. Finish with a summary: what is installed and wired, which features are
    on, the checks that passed, and what is left for me to do.
 ```
 

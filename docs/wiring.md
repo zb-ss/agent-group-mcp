@@ -60,10 +60,11 @@ What differs per client:
   server table sits between two marker comments and only that span is ever
   rewritten; a `[mcp_servers.agent-bus]` table of your own is left alone,
   even with `--force`. Codex starts MCP servers with a minimal
-  environment, so `AGENT_BUS_SESSION`, `AGENT_BUS_INSTANCE`, `AGENT_BUS_DB`
-  and `AGENT_BUS_AUDIT_LOG` are passed through with `env_vars`. When one
-  Codex process starts the MCP servers of several sessions, the bus cannot
-  tell those sessions apart and they share one session address. Its hooks
+  environment, so `AGENT_BUS_SESSION`, `AGENT_BUS_SPAWN_TOKEN`,
+  `AGENT_BUS_AUTHORITY_TOKEN`, `AGENT_BUS_INSTANCE`, `AGENT_BUS_DB` and
+  `AGENT_BUS_AUDIT_LOG` are passed through with `env_vars`. Each server binds
+  its address to the Codex thread id on its first tool call, so several
+  threads in one Codex process get their own addresses. Its hooks
   also record each session's thread id, so that a sender can wake it with
   `codex queue`.
 - **Antigravity CLI** — only starts MCP servers configured per user or

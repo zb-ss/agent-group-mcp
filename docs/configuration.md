@@ -189,10 +189,11 @@ stops `spawn` with an error naming it; `status` warns and carries on.
   after the folder rather than the label and `agent-bus status` does not
   link it to the spawn, wire the repo (`agent-bus init --clients codex`),
   which passes the variables through.
-- Codex: the managed per-repo block passes `AGENT_BUS_SPAWN_TOKEN` to the
-  MCP server along with `AGENT_BUS_SESSION`, so a spawned Codex session is
-  linked to its spawn. A repo wired for Codex by an earlier version needs
-  `agent-bus init --clients codex` again to get the token. When Codex is
+- Codex: the managed per-repo block passes `AGENT_BUS_SPAWN_TOKEN` and
+  `AGENT_BUS_AUTHORITY_TOKEN` to the MCP server along with
+  `AGENT_BUS_SESSION`, so a spawned Codex session is linked to its spawn and
+  a Codex dispatcher's messages are verified. A repo wired for Codex by
+  0.7.x needs `agent-bus init --clients codex` again to get them. When Codex is
   wired for the user only, the client's `user_wired` fragment (a list of
   arguments, `-c mcp_servers.agent-bus.env_vars=[...]` by default) is added
   right after `command`, so the spawned session passes the variables through
@@ -202,10 +203,9 @@ stops `spawn` with an error naming it; `status` warns and carries on.
   `agent-bus spawn --client opencode --model <model>` puts
   `OPENCODE_CONFIG_CONTENT='{"model":"<model>"}'` in the launched command.
   A client with neither `model` nor `model_env` still refuses `--model`.
-  Known limit: opencode 2.4.1 ignores the models of some providers (a local
-  Ollama provider was seen; a Google model was honoured) when it starts
-  with `--prompt`. The template therefore sets `"prompt_delivery": "paste"`:
-  opencode starts without a prompt, spawn waits `prompt_ready_seconds`
+  Paste delivery is the default for opencode because opencode 2.4.1 ignores
+  the models of some providers when it starts with `--prompt`. The template
+  sets `"prompt_delivery": "paste"`: opencode starts without a prompt, spawn waits `prompt_ready_seconds`
   (6 by default) and pastes the prompt file into the window (`tmux
   load-buffer`, `paste-buffer`, Enter), so the prompt still never travels in
   an argument and the model applies. A client that runs under another
@@ -216,21 +216,14 @@ stops `spawn` with an error naming it; `status` warns and carries on.
   default for every other client) passes the `prompt` fragment on the
   command line.
 - agy sessions are started with `--add-dir {dir}`, which opens the working
-  folder as a workspace; without it agy loaded no workspace plugin, so the
-  agent-bus tools were missing and the session stayed `starting`
-  (agy 1.5.17).
-  Checked with agy 1.5.17 and 1.5.18: a session started in the clone itself
-  joins the bus; agy asks once per conversation before it calls an agent-bus
-  tool unless you allow those tools in its settings. A worktree session used
-  to stay `starting`. The cause: agy does not load a workspace plugin whose
-  files are symlinks (`agy plugin validate` accepts both forms, and the same
-  files as real files load; tried and ruled out as the cause: folder trust,
-  `--add-dir`, the repo path in `mcp_config.json`). Spawn links the plugin
-  files into a worktree like every other wiring file, so for agy it then
-  replaces those links with real copies of the clone's files (byte for byte,
-  still naming the clone, kept out of `git status` through
-  `.git/info/exclude`); the worktree session now joins the bus. A plugin file
-  the repo itself tracks is left as it is. Dry runs copy nothing.
+  folder as a workspace; without it agy does not load the workspace plugin
+  and the agent-bus tools are missing. agy also does not load a plugin whose
+  files are symlinks, so spawn gives a worktree real copies of the plugin
+  files (byte for byte, still naming the clone, kept out of `git status`
+  through `.git/info/exclude`) in place of the links used for other wiring
+  files. A plugin file the repo itself tracks is left as it is. Dry runs
+  copy nothing. agy asks once per conversation before it calls an agent-bus
+  tool unless you allow those tools in its settings.
 - `spawn.clients.agy.worktree_trust` (`enabled` false by default, `file`,
   `key`) carries folder trust over to worktrees for Antigravity CLI. It acts
   only when the clone is already listed under `key` in that JSON file; the
@@ -255,8 +248,10 @@ stops `spawn` with an error naming it; `status` warns and carries on.
   the optional `model` and `remote` fragments follow as for `command`.
   `transcripts` is a glob (`{work_dir_key}`, `{work_dir}`) for the client's
   transcript files; the session is found there by its name, and the file's
-  size is checked. Only Claude Code has both by default; the others are
-  `null`, so their follow-ups start a new session.
+  size is checked. Only Claude Code can be resumed by name, because only
+  Claude Code has a transcript finder. Setting `resume_prompt` or
+  `transcripts` for another client has no effect, so its follow-ups start a
+  new session.
 - `model_env` (opencode by default) maps environment variables to a JSON
   value with a `{model}` placeholder; it is used for `--model` when the
   client has no `model` fragment.

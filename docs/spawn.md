@@ -30,9 +30,9 @@ agent-bus status
   paths listed. A repo that is not on this machine exits 1 (see Missing
   clone).
 - **Address.** The session becomes `<repo>/<client>-<label>`, for example
-  `repo-a/claude-fix-login`; the label is `--name`, at most 24 characters
-  (lowercase letters, digits and single dashes, starting with a letter; a
-  `--name` that starts with `-` is refused with exit 2).
+  `repo-a/claude-fix-login`; the label is `--name`, normalised: lowercased,
+  other characters become dashes, cut to 24 characters, and it must start
+  with a letter (a `--name` that starts with `-` is refused with exit 2).
   Spawn registers it on the roster in state `starting` and starts the
   client with `AGENT_BUS_SESSION=<label>`, so the client's MCP server
   claims exactly that address. The repo must be wired for that client
@@ -49,8 +49,8 @@ agent-bus status
 - **Cap.** At most `spawn.max_sessions` (default 10) spawned sessions can
   be active (`starting`, `running`, `working` or `waiting`). Another spawn
   exits 4 and names the running ones. A session that reported `done`, or
-  has ended, does not count. Spawning a name whose address is still active
-  exits 1.
+  has ended, does not count. Spawning a name whose address is still active, or live
+  in state `done`, exits 1.
 - **Missing clone.** A repo that is not on this machine is cloned only
   with `--clone`, into `repos.clone_root`. Without it, spawn exits 1 and
   prints the `git clone -- <url> <dir>` command. When a clone exists but is
@@ -87,16 +87,16 @@ agent-bus status
   (`spawn.worktree_root` is `null`) it is `<clone>/.worktrees/<label>`, and
   `/.worktrees/` is added to the repository's shared `info/exclude` (never
   to a tracked file), once, so git does not list it. With
-  `spawn.worktree_root` set, it is `<root>/<group>/<label>` as before and
+  `spawn.worktree_root` set, it is `<root>/<group>/<label>` and
   nothing is excluded. No fetch is done, so the ref is used as it is
   locally. An existing worktree directory is reused only when it is
   a git worktree of that clone; anything else at that path is refused.
   Why inside the clone: Claude Code, Codex and Antigravity CLI ask whether
   to trust any new folder, which an unattended session cannot answer.
   Claude Code and Codex treat a folder inside a trusted clone as trusted,
-  so the worktree starts without a prompt; Antigravity CLI asks again
-  unless you opt in to `spawn.clients.agy.worktree_trust` (below), in which
-  case answer it in the tmux window; opencode never asks. The trade-off: tools
+  so the worktree starts without a prompt; Antigravity CLI asks again,
+  so answer it in the tmux window, unless you opt in to
+  `spawn.clients.agy.worktree_trust` (see Configuration); opencode never asks. The trade-off: tools
   that scan or mount the main folder (IDEs, containers, file watchers) also
   see `.worktrees/`. Repo discovery (`init --scan`, `repos.roots`) skips
   `.worktrees` folders, so they are never taken for repos.
@@ -134,8 +134,9 @@ agent-bus status
 Exit codes: `0` started (or dry run), `1` could not start (no tmux, no
 local clone of the repo, name already active, a malformed `config.json` or
 a template typo), `2` bad usage (ambiguous repo, unknown client, a model
-for a client that has no model option, a `--name` or prompt file that
-starts with `-`, `--clone` with no clone folder configured), `4` the cap is
+for a client that has no model option, a `--name`, `--model` or `--worktree`
+value or a prompt file that starts with `-`, an empty prompt file, `--clone`
+with no clone folder configured), `4` the cap is
 reached.
 
 ## Session status (`agent-bus status`)
@@ -143,7 +144,7 @@ reached.
 `agent-bus status` shows, per repo, every live session and every spawned
 session: its client, state, when it was last seen, the tmux
 `session:window` it runs in, its folder when that differs from the repo's,
-and its topic. Ended sessions are hidden, and so are finished ones (no
+its unread count (`pending=N`), and its topic. Ended sessions are hidden, and so are finished ones (no
 running server, state `done`) once their last report is older than
 `status.hide_done_after_seconds` (default one day; see *Configuration*).
 `--all` shows both; nothing is deleted from the database. With nothing to
@@ -158,12 +159,12 @@ panes.
 
 | State | Where it comes from |
 | --- | --- |
-| `starting` | `spawn` registered the session; the client has not connected yet |
+| `starting` | `spawn` registered the session; the client has not connected yet. A spawned session that never reported shows `starting` until `spawn.startup_grace_seconds` has passed, then `ended` |
 | `running` | the session is live but has not reported a state |
 | `working` | the prompt hook, at the start of a turn, `set_session(state="working")`, or a wake: when the background watcher or a push hands mail over and wakes a session it is `working` (also when it was `done`; a follow-up is new work) |
 | `waiting` | the stop hook when a turn really ends (the session waits for you), or `set_session(state="waiting")` |
-| `done` | the agent called `set_session(state="done")`; it stays `done` until the next prompt |
-| `ended` | the session registry: no running server holds the session, whatever state it last reported |
+| `done` | the agent called `set_session(state="done")`; it stays `done` until the next prompt or wake, also after the client exits |
+| `ended` | no running server holds the session and its last report was not `done` |
 
 A stop hook that holds the turn open to deliver mail changes nothing, and a
 hook that cannot tell which session it serves writes no state. Renaming a

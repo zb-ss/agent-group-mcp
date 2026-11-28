@@ -96,8 +96,10 @@ notification, hit a webhook, ring a bell.
    whoever wakes claims the message, and waking its repo-mates too would
    start a turn in each of them for nothing.
 3. Every fire writes an `op="wake"` audit row alongside the `send`
-   row, with the launch status (`fired:OK`, `fired:ERR:…`, `disabled`,
-   `no-config`) so the bus log shows what happened.
+   row, with the launch status (`fired:OK` or `fired:ERR:…`), so the bus log shows
+   what happened. A wake that is rate limited (`rate-limited`) or whose
+   agent is not registered (`unregistered`) is logged too. Nothing is
+   written when wake is `disabled` or there is no config (`no-config`).
 4. The command receives routing info on **env vars**:
    `AGENT_BUS_FROM`, `AGENT_BUS_TO`, `AGENT_BUS_THREAD_ID`,
    `AGENT_BUS_MESSAGE_ID`, `AGENT_BUS_BODY_PREVIEW` (≤ 200 chars).
@@ -123,8 +125,7 @@ agent-bus wake-config clear web-app
 **emacs / vterm.** Requires `emacs --daemon` (or `M-x server-start`)
 and a vterm buffer named per agent, e.g. `*vterm: web-app*`.
 The command types into that buffer and submits, which fires
-UserPromptSubmit in Claude Code (or the equivalent in OpenCode /
-Gemini CLI), which lets the hook drain the inbox.
+UserPromptSubmit in Claude Code (or the equivalent in OpenCode), which lets the hook drain the inbox.
 
 ```bash
 agent-bus wake-config set web-app \

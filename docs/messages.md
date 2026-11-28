@@ -135,7 +135,8 @@ followed.
 
 **Channel rules.** `channels.<channel id>.rules` is an ordered list; the first
 rule that matches a message wins. Channels with rules are read in addition
-to your mentions.
+to your mentions. In a ruled channel, a message that no rule matches is
+ignored unless it mentions you.
 
 | Rule key | Meaning |
 | --- | --- |
@@ -165,7 +166,11 @@ A `respond` rule, and any rule whose `lifecycle` has a `close` pattern, must
 set `bot_ids` or `user_ids`; the config is refused otherwise. Without an
 author condition any member of the channel could start or close an incident
 session by posting the pattern. Open and close go through the same rule, so
-the close message must come from the same author as the alert.
+the close message must come from the same author as the alert, and a close
+or repeat message must yield the same `key` as the alert.
+
+A `respond` rule without `lifecycle` keeps one incident per rule and
+channel until it is closed or expires.
 
 ## Email (Maildir)
 

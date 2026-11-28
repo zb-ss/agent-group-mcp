@@ -7,21 +7,33 @@ _Part of the [agent-bus documentation](../README.md#documentation)._
 ```sql
 agents(name PK, repo_path, registered_at, last_seen,
        group_name NULL, client NULL, topic NULL,
-       state NULL, state_at NULL)
+       state NULL, state_at NULL, links NULL)       -- links: JSON list
 messages(message_id PK, from_agent, to_agent, body, thread_id,
          sent_at, read_at NULL, delivered_at NULL,
          addressed_to NULL, fanout_id NULL, to_group NULL, claimed_by NULL,
          authority NULL)
 sessions(server_pid, server_started, client_address,   -- PK
-         name, repo_path, lineage, session_key NULL, started_at, last_seen)
+         name, repo_path, lineage, session_key NULL,
+         boot_id NULL, pid_ns NULL, started_at, last_seen, ended_at NULL)
+wake_routes(route_key PK, client, address, driver, pid NULL, started NULL,
+            watcher_pid NULL, watcher_started NULL, token NULL,
+            command NULL, state NULL, boot_id NULL, pid_ns NULL,
+            updated_at)                             -- how a session can be woken
+wakes(address, woken_at, driver)                    -- for the wake rate limit
 repos(repo_path PK, repo_id NULL, checked_at)       -- cached remote ids
 spawns(name PK, client, repo_id NULL, repo_path, work_dir, model NULL,
        prompt_file, tmux_session, tmux_window, remote, spawned_at,
        role NULL)
 authorities(token_sha256 PK, role, created_at, revoked_at NULL,
             name NULL)                              -- hashes only, never tokens
--- Indices on (to_agent, read_at), (thread_id, sent_at),
--- agents(group_name), messages(fanout_id) and sessions(client_address).
+-- Indices:
+--   idx_messages_inbox     messages(to_agent, read_at)
+--   idx_messages_thread    messages(thread_id, sent_at)
+--   idx_messages_fanout    messages(fanout_id)
+--   idx_agents_group       agents(group_name)
+--   idx_sessions_address   sessions(client_address)
+--   idx_wake_routes_address wake_routes(address)
+--   idx_wakes_address      wakes(address, woken_at)
 -- Startup: PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
 ```
 
@@ -31,25 +43,48 @@ source of truth.
 
 ### Migrations
 
-The schema is versioned with `PRAGMA user_version` and migrated forward
-automatically the first time any `agent-bus` process opens the database;
-processes starting at the same moment serialize on the write lock and the
-steps run once. The first migration of an existing database saves a copy
-next to it as `bus.db.pre-migrate-<version>`. There is no downgrade.
+The schema is versioned with `PRAGMA user_version`, which holds
+`epoch × 1000 + step`. The epoch is 1, and 0.8.0 writes 1008. The database
+is migrated forward automatically the first time any `agent-bus` process
+opens it; processes starting at the same moment serialize on the write lock
+and the steps run once. The first migration of an existing database saves a
+copy next to it as `bus.db.pre-migrate-<version>`. There is no downgrade.
+
+The steps:
+
+1. base tables (0.4.x schema)
+2. group addressing columns
+3. sessions table and agent topics
+4. wake routes and wake history
+5. session state, repo ids and spawn records
+6. session links
+7. message authority, spawn roles and authority tokens
+8. authority session address
 
 Migrations only ever **add** nullable columns, tables and indexes, so an
 older `agent-bus` still works against a newer database — which matters
 because MCP servers started before an upgrade keep running. What an older
 version cannot do is expand a repo name into its agents; it writes one row
 to the bare name, and the first agent of that repo to read picks it up.
-Bus schema step 7 adds `messages.authority`, `spawns.role` and the
-`authorities` table, and step 8 adds `authorities.name`; a database of an
-earlier step upgrades with all rows intact. The dispatch database
-(`dispatch.db`) has its own steps; step 4 adds the task columns for the
-client of a session, the triage hand-off and the decision, and the
-`decision_log` table. Step 5 adds the `source_state`, `message_items`,
-`drafts` and `incidents` tables and the `tasks.decision_clone` column; reads
-of a database at an older step return nothing and never migrate it.
+A database of an earlier step upgrades with all rows intact.
+
+The dispatch database (`dispatch.db`) has its own steps, numbered 1 to 6
+with no epoch, and it is not copied before a migration:
+
+1. tasks table
+2. worktree, hold and approval columns
+3. start commit column
+4. triage, routing and decision log (the task columns for the client of a
+   session, the triage hand-off and the decision, and the `decision_log`
+   table)
+5. message sources, drafts and incidents (the `source_state`,
+   `message_items`, `drafts` and `incidents` tables and the
+   `tasks.decision_clone` column)
+6. incident spawn attempt time (`incidents.spawn_attempted_at` and the
+   `incident_spawn_attempts` table)
+
+Reads of a dispatch database at an older step return nothing and never
+migrate it.
 
 A change older versions could not survive would bump the schema *epoch*,
 which they refuse with a message to upgrade.
@@ -72,9 +107,16 @@ one JSON-lines record to `audit.log` **before returning**. Row shape:
   "addressed_to": "<what the sender typed: a name, a repo, or *>",
   "thread_id": "...",
   "body_preview": "<first 200 chars>",
-  "body_sha256": "<sha256 of full body>"
+  "body_sha256": "<sha256 of full body>",
+  "authority": "<role of a verified sender; send rows only>",
+  "wake_status": "<outcome; wake rows only>",
+  "wake_driver": "<how the wake was done; wake rows only>"
 }
 ```
+
+`authority`, `wake_status` and `wake_driver` are optional. `session` rows
+and rate-limited `wake` rows have a null `message_id` and `body_sha256`,
+with a note in `body_preview`.
 
 The full body lives only in SQLite — the log keeps a preview + hash so
 it stays grep-friendly while remaining tamper-evident. Hook deliveries
@@ -91,15 +133,16 @@ hashed and previewed in `audit.log`. To grep a thread:
 
 ```bash
 # every event in thread <id>, in order
-grep '"thread_id":"<id>"' ~/.claude-agent-bus/audit.log
+grep '"thread_id": "<id>"' ~/.claude-agent-bus/audit.log
 
 # every send by alpha
-grep '"op":"send".*"actor":"alpha"' ~/.claude-agent-bus/audit.log
+grep '"op": "send".*"actor": "alpha"' ~/.claude-agent-bus/audit.log
 
 # verify a message body's integrity (preview + hash)
-sqlite3 ~/.claude-agent-bus/bus.db \
+# (-newline '' stops sqlite3 adding a newline to the body)
+sqlite3 -newline '' ~/.claude-agent-bus/bus.db \
   "SELECT body FROM messages WHERE message_id='<id>'" \
-  | sha256sum
+  | shasum -a 256
 # compare against body_sha256 in the matching audit row
 ```
 

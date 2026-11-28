@@ -51,7 +51,8 @@ server tools; when it needs information it answers `escalate`.
 The packaged defaults were written against OpenCode 2.4.1 (its `run`
 flags `--file`, `--agent`, `--standalone` and `--auto` exist as used here).
 A canary run with these defaults (the permission block, `--agent scanner`, an
-environment limited to `PATH` and `HOME`, a cloud-hosted model through
+environment limited to the nine `pass_env` variables (`PATH`, `HOME`,
+`LANG`, `LC_ALL`, `TMPDIR` and four `XDG_*` folders), a cloud-hosted model through
 Ollama) asked to run a shell command and write a file: the model answered
 that it had no shell tool and the file was not created. The same run showed
 that OpenCode still offers a skill loader to the agent; it cannot run
@@ -103,13 +104,17 @@ agent-bus dispatch incidents close <id>   # close_reason manual; tells a live se
 ```
 
 `incidents close` and `drafts reset` are allowed for the same actors as `drafts approve`. `drafts approve` from your own shell needs an interactive terminal: it prints the
-target (kind, Slack channel or mailbox folder, link, character count, never the
-text) and waits for a typed `yes`. `--yes` skips the prompt but is accepted only
+target (kind, Slack channel or mailbox folder, link, character count), then
+the sender's header fields and the draft text, each line marked `| `, and
+waits for a typed `yes`. `--yes` skips the prompt but is accepted only
 for the verified dispatcher; from a shell it is refused.
 
 `list` and `show` work anywhere. `edit`, `approve` and `discard` succeed
 only for the verified dispatcher (from its session) or from a shell that is
 not an agent session; inside any other spawned session they are refused.
+The check is only that `AGENT_BUS_SESSION` and `AGENT_BUS_SPAWN_TOKEN` are
+unset. Every spawned session has them; a session you started by hand is not
+detected.
 This guards against a mistake or a prompt-injected agent, not against another
 process that already runs as your user.
 

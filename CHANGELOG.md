@@ -72,8 +72,8 @@ bus behaves as in 0.7.2, plus the new commands.
     whose state is unclear is kept.
   - **Notifications** on session state changes and failed spawns: log,
     macOS, Linux (`notify-send`) and email (TLS only, with an HTML part that
-    shows links). Alerts stay thin: names, states and links, never task or
-    message text.
+    shows links). Alerts stay thin: names, states, links and a task's
+    cleaned title; never descriptions, comments or message text.
   - **Timer:** `dispatch install-timer|uninstall-timer` writes a launchd
     plist or systemd user units and loads them only with `--load`;
     `dispatch.timer.always` polls around the clock.
@@ -107,7 +107,7 @@ bus behaves as in 0.7.2, plus the new commands.
 - `agent-bus init` for Claude Code also enables the server in the untracked
   `.claude/settings.local.json`, so a newly wired repository starts it
   without an approval prompt. Codex wiring passes `AGENT_BUS_SPAWN_TOKEN`
-  through to the server.
+  and `AGENT_BUS_AUTHORITY_TOKEN` through to the server.
 - The README is now a short overview with a quick start, a prompt to hand
   the setup to your agent, and a map of the documentation, which moved into
   topic pages under `docs/`.
@@ -124,12 +124,17 @@ bus behaves as in 0.7.2, plus the new commands.
   config, logs, the databases, prompts, errors or alerts, and a token with
   whitespace or control characters is refused. Sources only read, and the
   network ones use https without following redirects; a reply is written
-  only when you or the verified dispatcher approve its draft.
-- Only the verified dispatcher, or your own interactive shell after a typed
-  `yes`, can change or approve a draft; refused attempts are logged.
+  only when you or the verified dispatcher approve its draft, or when an
+  incident rule sets `auto_post_report`.
+- Only the verified dispatcher or a shell outside a spawned session can
+  edit, discard, approve or reset a draft; approve and reset also need a
+  terminal and a typed `yes`. Refused attempts are logged.
 - The dispatcher token reaches only its own window (a `0600` file read and
   deleted at launch), never argv. The bus stores its sha256 and revokes it
   on `dispatcher stop`; a forged `[verified dispatcher]` mark is removed.
+- Hook output indents each continuation line of a message body with
+  `  | `, so a body cannot pass for a header, and marks a message that
+  claims dispatcher authority without it as `[unverified: not the dispatcher]`.
 - Spawn refuses names, models and prompt files that start with `-`,
   ambiguous repo URLs and unsafe clone folder names, and passes `--` before
   the arguments of `git clone` and `git worktree add`.

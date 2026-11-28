@@ -121,6 +121,7 @@ it stays readable while still being scriptable via `--json`.
 | `AGENT_BUS_SESSION`               | server, hooks      | A label this session asks for: it becomes `<repo>/<client>-<label>`.                    |
 | `AGENT_BUS_INSTANCE`              | server, hooks      | `1`..`99`: the session number this session asks for.                                     |
 | `AGENT_BUS_SPAWN_TOKEN`           | server             | Set by `agent-bus spawn` in the command it launches; proves the session is the one that spawn started, however late it joins. Not for hand use. |
+| `AGENT_BUS_AUTHORITY_TOKEN`       | server, CLI `send` | Set only by `agent-bus dispatcher start`, in the dispatcher's window. Marks the dispatcher's sends as verified. Not for hand use. |
 | `AGENT_BUS_SESSIONS`              | server, hooks      | `0` turns session addresses off: every session of a client shares `<repo>/<client>`.     |
 | `AGENT_BUS_SESSION_RESUME_HOURS`  | server             | How long an ended session's address stays reserved for its own comeback. Default `1`, `0` disables. |
 | `AGENT_BUS_PROCESS_LOOKUP_TIMEOUT`| server, hooks      | Seconds to wait for `ps` where there is no `/proc` (macOS). Default `2`.                 |

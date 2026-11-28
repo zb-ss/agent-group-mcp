@@ -25,20 +25,24 @@ It works in one of two modes:
 - **Without a dispatcher**, with triage off, when the dispatcher cannot be
   messaged, or when a candidate has waited longer than
   `dispatch.triage.fallback_after_minutes`, the timer decides by the fixed
-  rules alone, as it always did.
+  rules alone.
 
 A dry run changes nothing in either mode: no bus message, no state written,
 no session started.
 
 One run does, in order:
 
-1. Takes a run lock. When another run holds it, the run exits 0 and does nothing.
-2. Checks `dispatch.working_hours`. Outside them it stops (`--ignore-hours` skips the check).
-3. Sends notifications for sessions it spawned earlier whose state changed (needs review, done, ended without done), and removes worktrees whose branch has been merged (see *Worktree cleanup*).
-4. Fetches the incomplete tasks assigned to the token's user that are due on or before today plus `lookahead_days`.
-5. Maps each task to a repo through `projects`: the repo comes from the first of the task's memberships whose project id is a key of `projects`. A task can sit in several projects at once, so map only the projects that belong to one repo and leave shared process projects (a board every repo uses, for example) unmapped; a rule's `project` scope is separate from this mapping and can name such a shared project. A task in no configured project is ignored and not stored.
-6. Classifies the task: rules are tried in order and the first match wins.
-7. Spawns a session with a prompt rendered from a playbook, or notifies only, according to the action of the task's type. With a running dispatcher a spawn-action task is handed to the dispatcher instead (result `delegated`; `would_delegate` in a dry run) and starts once the dispatcher has decided.
+1. With `dispatcher.keep_alive` on, a real run (not a dry run) inside working hours, or with `--ignore-hours`, starts the dispatcher first when none runs.
+2. Checks `dispatch.working_hours` (`--ignore-hours` skips the check). Outside them the task sources are skipped, but a message source that is due still runs. When nothing is due, the run stops.
+3. Takes a run lock. When another run holds it, the run exits 0 and does nothing. A dry run takes no lock.
+4. Runs the message sources that are due (Slack, Maildir, schedules), before the tasks.
+5. Inside working hours: sends notifications for sessions it spawned earlier whose state changed (needs review, done, ended without done), and removes worktrees whose branch has been merged (see *Worktree cleanup*).
+6. Fetches the incomplete tasks from each enabled task source: for Asana, the tasks assigned to the token's user that are due on or before today plus `lookahead_days`; for GitHub, see [GitHub issues and pull requests](github.md).
+7. Maps each Asana task to a repo through `projects`: the repo comes from the first of the task's memberships whose project id is a key of `projects`. A task can sit in several projects at once, so map only the projects that belong to one repo and leave shared process projects (a board every repo uses, for example) unmapped; a rule's `project` scope is separate from this mapping and can name such a shared project. A task in no configured project is ignored and not stored, unless the source lists `unmapped_repos` and a dispatcher runs (see [The dispatcher](dispatcher.md)); then it can become a candidate.
+8. Classifies the task: rules are tried in order and the first match wins.
+9. Spawns a session with a prompt rendered from a playbook, or notifies only, according to the action of the task's type. With a running dispatcher a spawn-action task is handed to the dispatcher instead (result `delegated`; `would_delegate` in a dry run) and starts once the dispatcher has decided.
+10. Closes idle windows (see *Window cleanup* in [Dispatched sessions](dispatch-sessions.md)), after the tasks.
+11. Releases the lock. The scanner's batches (see [Scanner, drafts and incidents](scanner.md)) run after that, under their own lock, so a slow model run never delays alert polling.
 
 ```bash
 agent-bus dispatch run [--dry-run] [--json] [--ignore-hours]
@@ -137,9 +141,9 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `dispatcher.dir` | Its working folder (`null`: `dispatcher` beside the database) |
 | `dispatcher.playbook` | Playbook name for its prompt (`dispatcher`) |
 | `dispatcher.remote` | Turn the client's Remote Control on (`true`) |
-| `dispatcher.keep_alive` | A real `dispatch run` starts the dispatcher when none runs; a start failure is a warning and the run continues with the fixed rules (`false`) |
+| `dispatcher.keep_alive` | A real `dispatch run` starts the dispatcher when none runs; it acts only inside working hours (or with `--ignore-hours`) and never in a dry run; a start failure is a warning and the run continues with the fixed rules (`false`) |
 | `triage.enabled` | Hand spawn-action tasks to a running dispatcher (`true`; inert while none runs) |
-| `triage.fallback_after_minutes` | A candidate the dispatcher has not decided after this many minutes is handled by the fixed rules (`60`) |
+| `triage.fallback_after_minutes` | A candidate the dispatcher has not decided after this many minutes is handled by the fixed rules (`60`; `null` turns the fallback off). An `ask` decision never falls back while the dispatcher runs |
 | `routing.enabled` | Choose client and model by the scoring policy (`false`) |
 | `routing.clients.<client>.weight` / `types` / `per_complexity` / `models` | Score parts of a client (`claude` 3/`{}`/1/`[]`, `codex` 2/`{}`/0/`[]`, `agy` 2/`{}`/0/`[]`); see *Routing* |
 | `routing.complexity.max` / `signals` | Highest complexity level and the signals that add to it (`5`, `[]`) |
