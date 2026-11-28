@@ -58,7 +58,8 @@ HOOK_EVENTS = (
     ("Stop", "hook-stop"),
 )
 PASSED_THROUGH_ENV = (
-    "AGENT_BUS_SESSION", "AGENT_BUS_SPAWN_TOKEN", "AGENT_BUS_INSTANCE", "AGENT_BUS_DB", "AGENT_BUS_AUDIT_LOG",
+    "AGENT_BUS_SESSION", "AGENT_BUS_SPAWN_TOKEN", "AGENT_BUS_AUTHORITY_TOKEN", "AGENT_BUS_INSTANCE",
+    "AGENT_BUS_DB", "AGENT_BUS_AUDIT_LOG",
 )
 
 # Where Codex keeps its per-user config; it honours this variable itself.
