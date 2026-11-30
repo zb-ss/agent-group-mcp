@@ -3,7 +3,10 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
-## Unreleased
+## 0.8.1
+
+Message alerts say which email they mean, and a backlog of messages
+arrives as one summary alert instead of one alert per message.
 
 ### Changed
 
@@ -27,6 +30,13 @@ change behaviour, and each release says what to expect.
 - `dispatch.alert_digest_max_items` (default `20`).
 - `dispatch.db` step 7: the subject and sender of each recorded message
   (owner-only, like the rest of the database).
+
+### Upgrading
+
+- `dispatch.db` migrates on the next real dispatch run (step 6 to 7,
+  additive). 0.8.0 still runs against the migrated database.
+- No config change is needed; `dispatch.alert_digest_max_items` defaults
+  to 20. No re-wiring, no new dependencies.
 
 ## 0.8.0
 
