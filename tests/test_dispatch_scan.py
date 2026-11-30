@@ -211,7 +211,7 @@ def test_actions(env, store):
     ctx = env.run(src)
     results = {d["item_id"]: d["result"] for d in ctx.decisions}
     assert results == {"a": "ignored", "b": "notified", "c": "drafted"}
-    assert titles(env) == ["tell", "message #1"]
+    assert titles(env) == ["tell", "#1: message"]
     assert store.get_draft(1).target["channel"] == CHAN
 
 
@@ -247,7 +247,7 @@ def test_lifecycle_hit_goes_to_incident(env, store):
     "verdict,result,alerts",
     [
         (Verdict("m1", "ignore"), "ignored", []),
-        (Verdict("m1", "reply", draft="hi"), "drafted", ["message #1"]),
+        (Verdict("m1", "reply", draft="hi"), "drafted", ["#1: message"]),
         (Verdict("m1", "owner"), "needs_owner", ["message"]),
         (Verdict("m1", "escalate", question="what?"), "needs_owner", ["message"]),
     ],
@@ -275,7 +275,8 @@ def test_scan_failed_logs_one_event_and_alerts(env, store):
     events = store.list_events(event="scan")
     assert len(events) == 1 and events[0]["detail"]["error"] == "not json"
     assert events[0]["detail"]["items"] == 2
-    assert len(env.notifier.sent) == 2
+    (note,) = env.notifier.sent
+    assert (note.state, note.title, len(note.items)) == ("needs you", "2 messages", 2)
     assert ctx.errors == ["fake: scanner failed (not json)"]
     assert {d["result"] for d in ctx.decisions} == {"scan_failed"}
 
@@ -321,15 +322,146 @@ def test_alerts_carry_no_message_text(env):
         "a": Verdict("a", "reply", draft="d"), "b": Verdict("b", "owner"),
         "c": Verdict("c", "escalate", question="q"),
     }
-    batch = tuple(
-        msg(i, text, title=f"{PLANT} subject", author=f"{PLANT}-sender") for i in "abcd"
-    )
+    subject = "Server down: web-1"
+    batch = tuple(msg(i, text, title=subject, author=f"{PLANT}-sender") for i in "abcd")
     rules = [{"name": "named", "action": "notify", "text": ["never"]}]
     env.run(FakeSource(batches=[Batch(batch, "1")], rules=rules))
     assert env.notifier.sent
     for n in env.notifier.sent:
-        assert PLANT not in json.dumps([n.title, n.state, n.url, n.session])
-        assert n.title in ("message", "message #1")
+        assert PLANT not in json.dumps([n.title, n.state, n.url, n.session, n.items])
+    assert sorted(titles(env)) == sorted([f"#1: {subject}", "2 messages"])
+    summary = next(n for n in env.notifier.sent if n.title == "2 messages")
+    assert [t for t, _ in summary.items] == [subject, subject]
+
+
+def test_single_item_alert_is_titled_with_its_subject(env):
+    env.scanner.verdicts = {"a": Verdict("a", "owner")}
+    m = msg("a", title="Server down: web-1")
+    env.run(FakeSource(batches=[Batch((m,), "1")]))
+    (note,) = env.notifier.sent
+    assert (note.title, note.url, note.items) == ("Server down: web-1", m.url, ())
+
+
+def test_item_without_subject_keeps_rule_name_or_default(env):
+    env.scanner.verdicts = {"a": Verdict("a", "owner"), "b": Verdict("b", "owner")}
+    rules = [{"name": "named", "action": "draft", "text": ["rulehit"]}]
+    for item_id, text in (("a", "rulehit"), ("b", "other")):
+        env.run(FakeSource(
+            name=f"s{item_id}",
+            batches=[Batch((msg(item_id, text, title="", source=f"s{item_id}"),), "1")],
+            rules=rules,
+        ))
+    assert sorted(titles(env)) == ["message", "named"]
+
+
+def test_draft_title_puts_the_trusted_id_first(env):
+    env.scanner.verdicts = {"a": Verdict("a", "reply", draft="d")}
+    cap = env.cfg["dispatch"]["title_max_chars"]
+    env.run(FakeSource(batches=[Batch((msg("a", title="S" * (cap * 2)),), "1")]))
+    (note,) = env.notifier.sent
+    assert note.title.startswith("#1: S") and len(note.title) <= cap + 3
+
+
+def test_a_subject_cannot_show_a_false_draft_id_after_ours(env):
+    env.scanner.verdicts = {"a": Verdict("a", "reply", draft="d")}
+    env.run(FakeSource(batches=[Batch((msg("a", title="Re: hi #99"),), "1")]))
+    (note,) = env.notifier.sent
+    assert note.title == "#1: Re: hi #99"
+
+
+def test_a_long_subject_is_cut_once_and_matches_the_stored_title(env, store):
+    env.cfg["dispatch"]["title_max_chars"] = 10
+    env.scanner.verdicts = {"a": Verdict("a", "owner")}
+    subject = "abcdefghi jklmnop"  # the 10th character is a space
+    env.run(FakeSource(batches=[Batch((msg("a", title=subject),), "1")]))
+    (note,) = env.notifier.sent
+    (item,) = store.list_items(results=None)
+    assert note.title == item.title == "abcdefghi..."
+    assert "...." not in note.title
+
+
+def test_clearing_a_delivered_summary_clears_every_listed_item(env, store):
+    batch = tuple(msg(i, title=f"Subject {i}") for i in "ab")
+    env.run(FakeSource(batches=[Batch(batch, "1")], default="notify"))
+    assert len(env.notifier.sent) == 1 and store.pending_alerts() == []
+
+
+def test_a_pass_sends_one_summary_capped_at_the_digest_limit(env):
+    env.cfg["dispatch"]["alert_digest_max_items"] = 2
+    batch = tuple(msg(i, title=f"Subject {i}") for i in "abc")
+    env.run(FakeSource(batches=[Batch(batch, "1")], default="notify"))
+    (note,) = env.notifier.sent
+    assert (note.state, note.title, note.more) == ("message", "3 messages", 1)
+    assert [t for t, _ in note.items] == ["Subject a", "Subject b"]
+
+
+def test_each_source_gets_its_own_notification(env):
+    one = FakeSource(name="one", batches=[Batch((msg("a", source="one"),), "1")], default="notify")
+    two = FakeSource(name="two", batches=[Batch((msg("b", source="two"),), "1")], default="notify")
+    env.run(one, two)
+    assert sorted(n.session for n in env.notifier.sent) == ["one", "two"]
+
+
+def test_undelivered_summary_leaves_every_item_pending_then_resends(env, store):
+    env.notifier.fail = True
+    batch = tuple(msg(i, title=f"Subject {i}") for i in "abc")
+    src = FakeSource(batches=[Batch(batch, "1")], default="notify")
+    env.run(src)
+    assert len(store.pending_alerts()) == 3
+    env.notifier.fail = False
+    env.run(src)
+    (note,) = env.notifier.sent
+    assert note.title == "3 messages"
+    assert store.pending_alerts() == []
+
+
+def _plant(env, store, event, item_id="p1", source="fake"):
+    store.record_item(
+        source, item_id, container=None, rule=None, action=None, result="x", url=None,
+        now="2030-01-07T09:00:00.000000Z",
+        alert={"event": event, "title": "T", "url": "", "session": None},
+    )
+
+
+def test_main_flush_never_sends_scan_alerts_and_scan_flush_never_sends_message(env, store):
+    _plant(env, store, "needs_owner", "p1")
+    _plant(env, store, "needs_owner", "p2")
+    scan.main_phase(env.ctx(), [])
+    assert env.notifier.sent == [] and len(store.pending_alerts()) == 2
+    scan.scan_phase(env.ctx(), [])
+    (note,) = env.notifier.sent
+    assert note.title == "2 messages" and store.pending_alerts() == []
+
+    env.notifier.sent.clear()
+    _plant(env, store, "message", "p3")
+    scan.scan_phase(env.ctx(), [])
+    assert env.notifier.sent == [] and len(store.pending_alerts()) == 1
+    scan.main_phase(env.ctx(), [])
+    assert titles(env) == ["T"] and store.pending_alerts() == []
+
+
+def test_event_switched_off_stores_no_alert(env, store):
+    env.cfg["dispatch"]["notify_on"].remove("needs_owner")
+    env.scanner.verdicts = {"a": Verdict("a", "owner")}
+    env.run(FakeSource(batches=[Batch((msg("a"),), "1")]))
+    assert env.notifier.sent == [] and store.pending_alerts() == []
+    assert store.has_item("fake", "a")
+
+
+def test_unknown_stored_event_is_cleared_without_sending(env, store):
+    _plant(env, store, "bogus")
+    scan.main_phase(env.ctx(), [])
+    assert env.notifier.sent == [] and store.pending_alerts() == []
+
+
+def test_items_store_the_cleaned_subject_and_sender(env, store):
+    env.scanner.verdicts = {"a": Verdict("a", "owner"), "b": Verdict("b", "owner")}
+    email = msg("a", title="Server down: web-1", author="ops@example.com", author_kind="email")
+    slack = msg("b", title="")
+    env.run(FakeSource(batches=[Batch((email, slack), "1")]))
+    rows = {i.item_id: i for i in store.list_items()}
+    assert (rows["a"].title, rows["a"].author) == ("Server down: web-1", "ops@example.com")
+    assert rows["b"].title is None and rows["b"].author == "U0000000001"
 
 
 def test_dry_run_has_no_side_effects(env, db):

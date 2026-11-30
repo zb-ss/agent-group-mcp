@@ -860,3 +860,92 @@ def test_status_still_prints_the_resume_line_after_the_window_is_closed(capsys, 
     monkeypatch.setattr(status, "collect", lambda *a, **k: [gone])
     assert cli.main(["dispatch", "status"]) == 0
     assert "    resume: cd /x && claude --resume t0000101-fix-the-login" in capsys.readouterr().out
+
+
+def _record(item_id, result, now, **fields):
+    DispatchStore().record_item(
+        fields.pop("source", "mail"), item_id, container=None, rule=fields.pop("rule", None),
+        action=None, result=result, url=fields.pop("url", None), now=now, **fields,
+    )
+
+
+def _local(stamp):
+    from datetime import datetime
+
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime(
+        "%Y-%m-%d %H:%M"
+    )
+
+
+def test_messages_empty_database_creates_nothing(capsys):
+    db = Path(os.environ["AGENT_BUS_DB"]).with_name("dispatch.db")
+    assert cli.main(["dispatch", "messages"]) == 0
+    assert "(no messages that alerted you)" in capsys.readouterr().out
+    assert cli.main(["dispatch", "messages", "--all"]) == 0
+    assert "(no recorded messages)" in capsys.readouterr().out
+    assert not db.exists()
+
+
+def test_messages_default_hides_quiet_results(capsys):
+    for n, result in enumerate(
+        ["needs_owner", "scan_failed", "notified", "drafted", "ignored", "escalated"]
+    ):
+        _record(f"m{n}", result, f"2030-01-07T10:0{n}:00.000000Z")
+    assert cli.main(["dispatch", "messages", "--json"]) == 0
+    shown = {r["result"] for r in json.loads(capsys.readouterr().out)}
+    assert shown == {"needs_owner", "scan_failed", "notified", "drafted"}
+    assert cli.main(["dispatch", "messages", "--all", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 6
+
+
+def test_messages_order_limit_and_source(capsys):
+    _record("old", "needs_owner", "2030-01-07T10:00:00.000000Z", title="Old one")
+    _record("new", "needs_owner", "2030-01-07T11:00:00.000000Z", title="New one")
+    _record("other", "needs_owner", "2030-01-07T09:00:00.000000Z", source="chat")
+    assert cli.main(["dispatch", "messages", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["item_id"] for r in rows] == ["new", "old", "other"]
+    assert cli.main(["dispatch", "messages", "--limit", "1", "--json"]) == 0
+    assert [r["item_id"] for r in json.loads(capsys.readouterr().out)] == ["new"]
+    assert cli.main(["dispatch", "messages", "--source", "chat", "--json"]) == 0
+    assert [r["item_id"] for r in json.loads(capsys.readouterr().out)] == ["other"]
+
+
+def test_messages_table_columns_and_dashes(capsys):
+    stamp = "2030-01-07T10:00:00.000000Z"
+    _record("a", "needs_owner", "2030-01-07T10:30:00.000000Z", rule="alerts",
+            url="https://example.com/m/1", title="Server down: web-1",
+            author="ops@example.com")
+    _record("b", "needs_owner", stamp)
+    assert cli.main(["dispatch", "messages"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "subjects and senders below are untrusted message data"
+    assert lines[1] == "TIME  SOURCE  RESULT  RULE  FROM  SUBJECT  LINK"
+    assert lines[2] == "  ".join([
+        _local("2030-01-07T10:30:00.000000Z"), "mail", "needs_owner", "alerts",
+        "ops@example.com", "Server down: web-1", "https://example.com/m/1",
+    ])
+    assert lines[3] == "  ".join([_local(stamp), "mail", "needs_owner", "-", "-", "-", "-"])
+
+
+def test_messages_refused_inside_an_agent_session(capsys, monkeypatch):
+    _record("a", "needs_owner", "2030-01-07T10:30:00.000000Z",
+            title="Server down: web-1", author="ops@example.com")
+    monkeypatch.setenv("AGENT_BUS_SESSION", "repo-a/claude-1")
+    assert cli.main(["dispatch", "messages"]) == 1
+    captured = capsys.readouterr()
+    assert "agent session" in captured.err
+    assert "Server down" not in captured.out + captured.err
+    assert "ops@example.com" not in captured.out + captured.err
+    monkeypatch.delenv("AGENT_BUS_SESSION")
+    assert cli.main(["dispatch", "messages"]) == 0
+    assert "Server down: web-1" in capsys.readouterr().out
+
+
+def test_messages_json_nests_untrusted_and_keeps_utc(capsys):
+    _record("a", "needs_owner", "2030-01-07T10:30:00.000000Z",
+            title="Server down: web-1", author="ops@example.com")
+    assert cli.main(["dispatch", "messages", "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)[0]
+    assert row["untrusted"] == {"author": "ops@example.com", "title": "Server down: web-1"}
+    assert row["seen_at"] == "2030-01-07T10:30:00.000000Z"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -259,6 +259,13 @@ def _add_spawn_attempts(conn: sqlite3.Connection) -> None:
     )
 
 
+def _add_item_titles(conn: sqlite3.Connection) -> None:
+    """The subject and sender of a message item, so `dispatch messages` can say
+    which message an alert meant; rows recorded before this step keep NULL."""
+    _add_column_if_missing(conn, "message_items", "title", "TEXT")
+    _add_column_if_missing(conn, "message_items", "author", "TEXT")
+
+
 MIGRATIONS = (
     Migration(1, "tasks table", _create_tasks),
     Migration(2, "worktree, hold and approval columns", _add_m1_columns),
@@ -266,6 +273,7 @@ MIGRATIONS = (
     Migration(4, "triage, routing and decision log", _add_m2),
     Migration(5, "message sources, drafts and incidents", _add_m3),
     Migration(6, "incident spawn attempt time", _add_spawn_attempts),
+    Migration(7, "message item subject and sender", _add_item_titles),
 )
 # The step that adds the triage columns and the decision log.
 TRIAGE_STEP = next(m.step for m in MIGRATIONS if m.apply is _add_m2)
@@ -404,6 +412,8 @@ class ItemRecord:
     action: str | None = None
     url: str | None = None
     alert: dict | None = None
+    title: str | None = None
+    author: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -495,8 +505,9 @@ class DispatchStore:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        # The DB holds task titles and links: create it (and the -wal/-shm
-        # SQLite derives from it) owner-only, whatever the caller's umask.
+        # The DB holds task titles and links, message subjects and senders:
+        # create it (and the -wal/-shm SQLite derives from it) owner-only,
+        # whatever the caller's umask.
         old_umask = os.umask(0o077)
         try:
             conn = sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
@@ -604,6 +615,33 @@ class DispatchStore:
             "SELECT * FROM message_items WHERE alert IS NOT NULL ORDER BY seen_at, item_id"
         )
         return [_item(row) for row in rows]
+
+    def list_items(
+        self,
+        *,
+        results: Sequence[str] | None = None,
+        source: str | None = None,
+        limit: int | None = None,
+    ) -> list[ItemRecord]:
+        """Recorded message items, newest first. A read: it never migrates."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if results is not None:
+            if not results:
+                return []
+            clauses.append("result IN (" + ", ".join("?" * len(results)) + ")")
+            params.extend(results)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        query = "SELECT * FROM message_items"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY seen_at DESC, item_id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+        return [_item(row) for row in self._read_all(query, tuple(params))]
 
     def get_draft(self, draft_id: int) -> DraftRecord | None:
         row = self._read_one("SELECT * FROM drafts WHERE id = ?", (draft_id,))
@@ -753,15 +791,20 @@ class DispatchStore:
         url: str | None,
         now: str,
         alert: Mapping | None = None,
+        title: str | None = None,
+        author: str | None = None,
     ) -> None:
         self.init_schema()
         alert_json = json.dumps(dict(alert), sort_keys=True) if alert is not None else None
         with self.connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO message_items "
-                "(source, item_id, container, rule, action, result, url, seen_at, alert) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (source, item_id, container, rule, action, result, url, now, alert_json),
+                "(source, item_id, container, rule, action, result, url, seen_at, alert, "
+                "title, author) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    source, item_id, container, rule, action, result, url, now, alert_json,
+                    title, author,
+                ),
             )
 
     def prune_message_items(self, older_than: str) -> int:
@@ -806,6 +849,24 @@ class DispatchStore:
                 "UPDATE message_items SET alert = NULL WHERE source = ? AND item_id = ?",
                 (source, item_id),
             )
+
+    def clear_alerts(self, pairs: Sequence[tuple[str, str]]) -> None:
+        """Clear the pending alert of every (source, item_id) pair in one
+        transaction: a delivered summary is cleared whole or not at all."""
+        if not pairs:
+            return
+        self.init_schema()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.executemany(
+                    "UPDATE message_items SET alert = NULL WHERE source = ? AND item_id = ?",
+                    list(pairs),
+                )
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
 
     def add_draft(
         self,

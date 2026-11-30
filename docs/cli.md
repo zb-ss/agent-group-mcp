@@ -102,7 +102,7 @@ Task dispatch has its own commands, described in
 [Dispatching tasks](dispatch.md):
 `dispatch run`, `dispatch status`, `dispatch approve`, `dispatch candidates`,
 `dispatch decide`, `dispatch drafts`, `dispatch incidents`, `dispatch scanner`,
-`dispatch decisions`, `dispatch github`, `dispatch install-timer` and
+`dispatch decisions`, `dispatch messages` (refused inside any agent session except the verified dispatcher), `dispatch github`, `dispatch install-timer` and
 `dispatch uninstall-timer`. `agent-bus quota
 record|show` feeds and shows quota-aware routing. The always-on dispatcher session has
 `dispatcher start|stop|status`, and `agent-bus resume` reopens an ended

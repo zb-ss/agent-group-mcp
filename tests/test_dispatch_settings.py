@@ -446,6 +446,9 @@ MESSAGE_BAD_VALUES = [
     ({"incident": {"max_url_chars": 1.5}}, "dispatch.incident.max_url_chars"),
     ({"message_retention_days": 0}, "dispatch.message_retention_days"),
     ({"message_retention_days": 1.5}, "dispatch.message_retention_days"),
+    ({"alert_digest_max_items": 0}, "dispatch.alert_digest_max_items"),
+    ({"alert_digest_max_items": -3}, "dispatch.alert_digest_max_items"),
+    ({"alert_digest_max_items": "20"}, "dispatch.alert_digest_max_items"),
     ({"drafts": {"sending_stale_minutes": 0}}, "dispatch.drafts.sending_stale_minutes"),
     ({"drafts": {"sending_stale_minutes": "30"}}, "dispatch.drafts.sending_stale_minutes"),
     ({"drafts": None}, "dispatch.drafts"),
@@ -502,6 +505,7 @@ def test_new_message_keys_have_documented_defaults(bus_paths):
     assert cfg["sources"]["slack"]["mentions"]["include_direct_messages"] is False
     assert cfg["drafts"]["sending_stale_minutes"] == 30
     assert cfg["message_retention_days"] == 30
+    assert cfg["alert_digest_max_items"] == 20
     assert cfg["incident"]["max_key_chars"] == 200
     caps = {k: cfg["incident"][k] for k in ("max_name_chars", "max_time_chars", "max_url_chars")}
     assert caps == {"max_name_chars": 120, "max_time_chars": 60, "max_url_chars": 500}

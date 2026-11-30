@@ -68,7 +68,7 @@ version cannot do is expand a repo name into its agents; it writes one row
 to the bare name, and the first agent of that repo to read picks it up.
 A database of an earlier step upgrades with all rows intact.
 
-The dispatch database (`dispatch.db`) has its own steps, numbered 1 to 6
+The dispatch database (`dispatch.db`) has its own steps, numbered 1 to 7
 with no epoch, and it is not copied before a migration:
 
 1. tasks table
@@ -82,6 +82,8 @@ with no epoch, and it is not copied before a migration:
    `tasks.decision_clone` column)
 6. incident spawn attempt time (`incidents.spawn_attempted_at` and the
    `incident_spawn_attempts` table)
+7. message item subject and sender (nullable `title` and `author` columns on
+   `message_items`)
 
 Reads of a dispatch database at an older step return nothing and never
 migrate it.

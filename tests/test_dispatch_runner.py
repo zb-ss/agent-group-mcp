@@ -1563,6 +1563,17 @@ def test_scan_phase_runs_after_the_run_lock_is_released(h, monkeypatch):
     assert seen == {"run_lock_free": True}
 
 
+def test_scan_phase_runs_on_a_real_pass_with_nothing_queued(h, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runner.scan, "main_phase", lambda pctx, sources: [])
+    monkeypatch.setattr(runner.scan, "scan_phase", lambda pctx, queued: calls.append(queued))
+    _go_messages(h, [FakeMessageSource()])
+    assert calls == [[]]
+    calls.clear()
+    _go_messages(h, [FakeMessageSource()], dry_run=True)
+    assert calls == []
+
+
 def test_scan_phase_is_skipped_while_the_scan_lock_is_held(h, monkeypatch):
     class Queue:
         source = FakeMessageSource()

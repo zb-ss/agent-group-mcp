@@ -121,9 +121,21 @@ for each worktree it keeps.
 
 Message events use the same notifiers as tasks. The events are
 `message` (a `notify` rule matched), `draft_ready`, `needs_owner`,
-`incident_opened`, `incident_closed` and `incident_report`. An alert carries
-only the source name, a state, the rule name (and the draft id) and a link.
-It never carries message text, a subject or a sender. A config that sets
+`incident_opened`, `incident_closed` and `incident_report`. An alert is
+titled with the email subject when the source gives one (Maildir), cleaned to
+one line and capped at `title_max_chars` like a task title; otherwise it is
+titled with the rule name, or `message`. A `draft_ready` alert for a reply
+draft starts with the draft id (`#<id>: <subject>`), so a subject cannot show
+a false id; an incident report draft keeps `<rule> #<id>`. Slack messages
+have no subject, so their alerts keep the rule name. An alert never carries an email body, a sender, a comment or Slack
+message text. Several alerts of one source and one state in the same run
+arrive as one summary titled `<N> messages`; the email and the notify log
+list up to `dispatch.alert_digest_max_items` titles, each with its link when
+it has one, then `<count> more: agent-bus dispatch messages`. Desktop banners
+show only the summary title. An alert that could not be delivered is retried
+on the next run, grouped the same way. Incident alerts are always sent at
+once, one each. See `agent-bus dispatch messages` to find which messages an
+alert meant. A config that sets
 `dispatch.notify_on` itself must list these events too, or they are not sent.
 
 ## Resuming a spawned session

@@ -72,6 +72,7 @@ stops `spawn` with an error naming it; `status` warns and carries on.
     "templates_dir": null,
     "prompts_dir": null,
     "title_max_chars": 120,
+    "alert_digest_max_items": 20,
     "overlap_max_items": 10,
     "fetch_timeout_seconds": 120,
     "schedule_tolerance_seconds": 30,

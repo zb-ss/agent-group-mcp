@@ -482,6 +482,20 @@ def test_items_dedupe_and_alert_queue(bus_db):
     assert store.has_item("slack", "1")
 
 
+def test_clear_alerts_clears_exactly_the_given_pairs(bus_db):
+    store = DispatchStore()
+    for source, item_id in (("slack", "1"), ("slack", "2"), ("maildir", "1")):
+        store.record_item(
+            source, item_id, container=None, rule="r", action="notify", result="notified",
+            url=None, now=NOW, alert={"event": "message"},
+        )
+    store.clear_alerts([])
+    assert len(store.pending_alerts()) == 3
+    store.clear_alerts([("slack", "1"), ("maildir", "1")])
+    assert [(i.source, i.item_id) for i in store.pending_alerts()] == [("slack", "2")]
+    assert store.has_item("slack", "1") and store.has_item("maildir", "1")
+
+
 def test_decision_clone_round_trips_and_clears_with_triage_fields(bus_db):
     from agent_bus.dispatch.store import TRIAGE_FIELDS
 
@@ -575,11 +589,84 @@ def test_prune_on_a_missing_or_step_four_database_writes_nothing(bus_db):
     assert store.get("asana", "1") is not None
 
 
-def test_message_items_hold_no_message_text(bus_db):
+def _step_six_db(store: DispatchStore) -> None:
+    """A database a step-6 build created: message_items has no title or author."""
+    conn = sqlite3.connect(store.path)
+    for migration in MIGRATIONS[:6]:
+        migration.apply(conn)
+    conn.execute("PRAGMA user_version = 6")
+    conn.execute(
+        "INSERT INTO message_items "
+        "(source, item_id, container, rule, action, result, url, seen_at, alert) "
+        "VALUES ('mail', 'm1', NULL, 'r', 'notify', 'needs_owner', NULL, ?, NULL)",
+        (NOW,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_step_six_database_keeps_its_items_through_the_title_step(bus_db):
+    store = DispatchStore()
+    _step_six_db(store)
+    items = store.list_items()
+    assert [i.item_id for i in items] == ["m1"]
+    assert items[0].title is None and items[0].author is None
+    assert _version(store.path) == 6  # a read never migrates
+    store.init_schema()
+    assert _version(store.path) == MIGRATIONS[-1].step
+    assert [i.item_id for i in store.list_items()] == ["m1"]
+    with store.connect() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(message_items)")}
+    assert {"title", "author"} <= columns
+    store.init_schema()
+    assert _version(store.path) == MIGRATIONS[-1].step
+    assert [i.item_id for i in store.list_items()] == ["m1"]
+
+
+def _record(store, item_id, now, *, result="needs_owner", source="mail", **extra):
+    store.record_item(
+        source, item_id, container=None, rule="r", action="notify",
+        result=result, url=None, now=now, **extra,
+    )
+
+
+def test_record_item_round_trips_title_and_author(bus_db):
+    store = DispatchStore()
+    alert = {"event": "needs_owner", "title": "Server down: web-1", "url": "", "session": None}
+    _record(store, "a", NOW, title="Server down: web-1", author="alerts@example.com", alert=alert)
+    _record(store, "b", NOW)
+    items = {i.item_id: i for i in store.list_items()}
+    assert items["a"].title == "Server down: web-1"
+    assert items["a"].author == "alerts@example.com"
+    assert items["b"].title is None and items["b"].author is None
+    pending = store.pending_alerts()
+    assert [(i.item_id, i.title, i.author) for i in pending] == [
+        ("a", "Server down: web-1", "alerts@example.com")
+    ]
+
+
+def test_list_items_orders_and_filters(bus_db):
+    store = DispatchStore()
+    assert store.list_items() == []
+    assert not store.path.exists()
+    _record(store, "a", "2026-01-01T00:00:01Z", result="needs_owner")
+    _record(store, "b", "2026-01-01T00:00:02Z", result="ignored", source="chat")
+    _record(store, "c", "2026-01-01T00:00:03Z", result="scan_failed")
+    assert [i.item_id for i in store.list_items()] == ["c", "b", "a"]
+    assert [i.item_id for i in store.list_items(results=["needs_owner", "scan_failed"])] == [
+        "c", "a",
+    ]
+    assert [i.item_id for i in store.list_items(source="chat")] == ["b"]
+    assert [i.item_id for i in store.list_items(limit=2)] == ["c", "b"]
+    assert store.list_items(results=[]) == []
+
+
+def test_message_items_hold_subject_and_sender_but_no_body(bus_db):
     store = DispatchStore()
     store.init_schema()
     with store.connect() as conn:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(message_items)")}
     assert columns == {
         "source", "item_id", "container", "rule", "action", "result", "url", "seen_at", "alert",
+        "title", "author",
     }

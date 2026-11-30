@@ -42,7 +42,7 @@ One run does, in order:
 8. Classifies the task: rules are tried in order and the first match wins.
 9. Spawns a session with a prompt rendered from a playbook, or notifies only, according to the action of the task's type. With a running dispatcher a spawn-action task is handed to the dispatcher instead (result `delegated`; `would_delegate` in a dry run) and starts once the dispatcher has decided.
 10. Closes idle windows (see *Window cleanup* in [Dispatched sessions](dispatch-sessions.md)), after the tasks.
-11. Releases the lock. The scanner's batches (see [Scanner, drafts and incidents](scanner.md)) run after that, under their own lock, so a slow model run never delays alert polling.
+11. Releases the lock. The scanner's batches (see [Scanner, drafts and incidents](scanner.md)) run after that, under their own lock, so a slow model run never delays alert polling. That lock is taken on every real run, because the scan phase also retries undelivered alerts.
 
 ```bash
 agent-bus dispatch run [--dry-run] [--json] [--ignore-hours]
@@ -129,6 +129,7 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `templates_dir` | Directory of playbook files that override the built-ins (`null`) |
 | `prompts_dir` | Where rendered prompt files are written (`dispatch-prompts` beside the database) |
 | `title_max_chars` | Cap on task text copied into a prompt (`120`) |
+| `alert_digest_max_items` | Most message titles one summary alert lists; the rest are counted with a pointer to `agent-bus dispatch messages` (`20`) |
 | `overlap_max_items` | Cap on the list of other in-flight or handled tasks of the same project (`10`) |
 | `fetch_timeout_seconds` | Timeout for `git fetch` before a spawn (`120`) |
 | `notify_on` | Which events notify: `waiting`, `done`, `ended`, `spawn_failed`, `notify`, `needs_approval`, `worktree_removed`, and the message events `message`, `draft_ready`, `needs_owner`, `incident_opened`, `incident_closed`, `incident_report` (all thirteen). A config that sets `notify_on` itself must list every event it wants, see *Alerts* |
@@ -253,12 +254,16 @@ private file and passed to `spawn` as `--prompt-file`.
 - `linux` runs `notify-send` (`notifiers.linux.notify_send_bin`) on Linux and does nothing elsewhere. It is on by default, and quiet when the binary is not on `PATH` or no desktop session is present (`DISPLAY` and `WAYLAND_DISPLAY` both unset; no error, no alert lost: the log and email notifiers still run), so a headless machine needs no change; set `notifiers.linux.enabled` to `false` to be explicit. A session bus address (`DBUS_SESSION_BUS_ADDRESS`) alone does not count: SSH logins and lingering user services have one without a notification daemon. The desktop check and `notify-send` both use the process environment merged with `dispatch.env_file`. The command is started without a shell, and the task title sits only in the summary argument, after a `--` separator.
 - `email` needs `host`, `from`, `to` and `security`, and `username` and `password_env` together or not at all: `tls` (port 465, implicit TLS) or `starttls` (port 587). The certificate is verified and there is no plaintext fallback: when TLS cannot be established nothing is sent. The password is read from the variable named by `password_env`.
 
+A summary alert lists its item titles in the email and the log.
+
 Messages carry only the session name, the state, the task title, the task
 link and the links the session attached with `set_session(links=[...])`
 (entries that are not `http` or `https`, or exceed the bounds, are dropped;
 at most 8). The email is multipart: a plain text part with one
 `label: url` line per link, and an HTML part with clickable, escaped
-anchors. The macOS, Linux and log notifications stay one line. Each
+anchors. The macOS and Linux notifications stay one line. A log entry is
+one line too, except for a summary alert, which adds a line per listed item
+(and its link) and a line for the items not listed. Each
 transition (needs review, done, ended without done, spawn failed) and each
 notify-only task is notified once. A messaged session that ends without
 answering is reported as ended without done, even when it reported `done`

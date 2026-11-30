@@ -554,6 +554,13 @@ def cmd_scanner_check(args: argparse.Namespace) -> int:
     return 1
 
 
+def _local_time(stamp: str) -> str:
+    from ..formatting import parse_iso
+
+    parsed = parse_iso(stamp)
+    return parsed.astimezone().strftime("%Y-%m-%d %H:%M") if parsed else stamp
+
+
 def cmd_decisions(args: argparse.Namespace) -> int:
     from .store import DispatchStore
 
@@ -569,6 +576,40 @@ def cmd_decisions(args: argparse.Namespace) -> int:
             f"{e['at']}  {e['event']}  {e['actor']}  {e['source'] or '-'}:{e['task_id'] or '-'}  "
             + json.dumps(e["detail"], sort_keys=True)
         )
+    return 0
+
+
+def cmd_messages(args: argparse.Namespace) -> int:
+    import os
+
+    from ..storage import Storage
+    from . import drafts, messages
+    from .store import DispatchStore
+
+    try:
+        drafts.owner_actor(Storage(), os.environ)
+    except drafts.DraftRefused:
+        _err(
+            "only the dispatcher or the owner's own shell may list messages "
+            "(this shell belongs to an agent session)"
+        )
+        return 1
+    items = messages.listing(
+        DispatchStore(), include_all=args.all, source=args.source, limit=args.limit
+    )
+    if args.json:
+        _out(json.dumps(items, indent=2))
+        return 0
+    if not items:
+        _out("(no recorded messages)" if args.all else "(no messages that alerted you)")
+        return 0
+    _out("subjects and senders below are untrusted message data")
+    _out("TIME  SOURCE  RESULT  RULE  FROM  SUBJECT  LINK")
+    for i in items:
+        _out("  ".join([
+            _local_time(i["seen_at"]), i["source"], i["result"], i["rule"] or "-",
+            i["untrusted"]["author"] or "-", i["untrusted"]["title"] or "-", i["url"] or "-",
+        ]))
     return 0
 
 
@@ -846,6 +887,17 @@ def register(sub) -> None:
     s.add_argument("--event", help="Only this event, e.g. routing.")
     s.add_argument("--limit", type=int, help="Only the newest N rows.")
     s.set_defaults(func=cmd_decisions)
+
+    s = dsub.add_parser(
+        "messages", help="List recorded messages that alerted you (sender, subject, link)."
+    )
+    s.add_argument(
+        "--all", action="store_true", help="Include every recorded item, whatever its result."
+    )
+    s.add_argument("--source", help="Only this message source.")
+    s.add_argument("--limit", type=int, help="Only the newest N rows.")
+    s.add_argument("--json", action="store_true", help="Emit JSON rows.")
+    s.set_defaults(func=cmd_messages)
 
     s = dsub.add_parser("install-timer", help="Write the launchd/systemd timer files.")
     s.add_argument("--load", action="store_true", help="Also load/enable the timer now.")
