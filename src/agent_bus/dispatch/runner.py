@@ -1331,8 +1331,7 @@ def run(
             return RunReport(skipped="another run is in progress")
         queued = _execute(ctx, pctx, sources, due_messages, tasks_due, collect)
         _prune_messages(ctx)
-    if queued:
-        _scan_after(pctx, queued)
+    _scan_after(pctx, queued)
     return _finish(ctx, pctx)
 
 
@@ -1354,7 +1353,9 @@ def _finish(ctx: _Ctx, pctx: messages.PassCtx) -> RunReport:
 
 def _scan_after(pctx: messages.PassCtx, queued: list) -> None:
     """The scanner batches run after the run lock is released, under their own
-    lock, so a slow model run never delays alert polling."""
+    lock, so a slow model run never delays alert polling. It runs on every real
+    pass, also with nothing queued, because the scan phase is what retries
+    undelivered needs_owner and draft_ready alerts."""
     with run_lock(settings.scan_lock_path()) as acquired:
         if acquired:
             scan.scan_phase(pctx, queued)

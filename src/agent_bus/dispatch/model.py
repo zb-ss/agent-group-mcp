@@ -77,6 +77,11 @@ def _flatten(text: str) -> str:
 
 
 def _truncate(text: str, max_chars: int) -> str:
+    """Cap at `max_chars` plus the ellipsis. Idempotent: text that already is
+    such a truncation is returned unchanged, so a second pass with the same cap
+    cannot turn `... ...` into `....`."""
+    if text.endswith("...") and len(text) <= max_chars + 3:
+        return text
     if len(text) > max_chars:
         return text[:max_chars].rstrip() + "..."
     return text

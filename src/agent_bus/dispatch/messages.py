@@ -1,8 +1,9 @@
 """Message model, source protocol and the per-pass context.
 
 Message text is untrusted: it reaches a prompt file only inside an
-untrusted-data block and never an argv or an alert. Decisions and alerts carry
-ids, rule names and links only."""
+untrusted-data block and never an argv or an alert. An alert carries ids, rule
+names, links and, for email, the subject, cleaned and capped like a task title.
+Decisions carry ids, rule names and links only."""
 
 from __future__ import annotations
 
@@ -115,8 +116,8 @@ def alert(
     ctx: PassCtx, event: str, *, source: str, title: str, url: str,
     session: str | None = None,
 ) -> bool:
-    """Thin alert: source, state, a rule name or id, and a link. Callers pass
-    only a rule name (or `mention`/`default`) and an id as `title`."""
+    """Thin alert: source, state, a title and a link. The title is a rule name,
+    an id or an email subject; never a body, a comment, a sender or Slack text."""
     if event not in ctx.dispatch["notify_on"]:
         return True
     delivered, errors = notify.deliver(
@@ -126,3 +127,50 @@ def alert(
     )
     ctx.errors.extend(errors)
     return delivered
+
+
+def alert_items(
+    ctx: PassCtx, event: str, *, source: str, entries: Sequence[tuple[str, str]],
+) -> bool:
+    """One alert for a source's pending items of one event. A single item goes
+    out as itself; several become one summary listing up to
+    `alert_digest_max_items` titles and counting the rest."""
+    if event not in ctx.dispatch["notify_on"]:
+        return True
+    if len(entries) == 1:
+        return alert(ctx, event, source=source, title=entries[0][0], url=entries[0][1])
+    shown = tuple(entries[: ctx.dispatch["alert_digest_max_items"]])
+    delivered, errors = notify.deliver(
+        ctx.notifiers,
+        Notification(
+            source, STATES[event], f"{len(entries)} messages", "",
+            items=shown, more=len(entries) - len(shown),
+        ),
+        max_chars=ctx.dispatch["title_max_chars"],
+    )
+    ctx.errors.extend(errors)
+    return delivered
+
+
+# The results that sent the owner a message alert, i.e. what `dispatch messages`
+# lists by default.
+ALERTED_RESULTS = ("needs_owner", "scan_failed", "notified", "drafted")
+
+
+def listing(
+    store, *, include_all: bool = False, source: str | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """Recorded message items, newest first; by default only those that alerted
+    the owner. Sender-written values are nested under `untrusted`."""
+    records = store.list_items(
+        results=None if include_all else ALERTED_RESULTS, source=source, limit=limit,
+    )
+    return [
+        {
+            "seen_at": r.seen_at, "source": r.source, "item_id": r.item_id,
+            "result": r.result, "rule": r.rule, "url": r.url,
+            "untrusted": {"author": r.author, "title": r.title},
+        }
+        for r in records
+    ]

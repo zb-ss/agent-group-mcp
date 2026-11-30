@@ -23,7 +23,7 @@ only for the features you use:
   - The Slack source reads the Web API and writes to it only when a reply
     draft is approved or an incident report is posted (see below). The Maildir
     source reads a local folder.
-  - The email notifier sends alerts (session, state, task title and links) to
+  - The email notifier sends alerts (session, state, task title or email subject, and links) to
     your configured address, over TLS only.
   - With the scanner on, a local client process (OpenCode by default) reads
     batches of message text, which goes to whatever model that client is
@@ -39,10 +39,10 @@ only for the features you use:
   bodies. Treat both as message content and back them up and protect them
   accordingly. They are created with your umask, so other local users may be
   able to read them; on a shared machine run `chmod 700 ~/.claude-agent-bus`.
-- Owner-only whatever the umask: `dispatch.db` (task titles and draft reply
-  text), playbook prompt files, the scanner's folder and prompts, the push
+- Owner-only whatever the umask: `dispatch.db` (task titles, draft reply
+  text, and the subject and sender of each recorded message), playbook prompt files, the scanner's folder and prompts, the push
   credentials of agy sessions, the dispatcher's token file, quota snapshots,
-  the notify log, incident reports, and email drafts placed in your Maildir.
+  the notify log (task titles and email subjects), incident reports, and email drafts placed in your Maildir.
   A `config.json` that agent-bus writes is `0600` (an existing file keeps its
   mode), and an env file that others can read is refused.
 - Agent names and repo paths are recorded in the `agents` table and the audit
@@ -111,8 +111,16 @@ only for the features you use:
   `sources.github.trusted_authors` (empty by default); every other item only
   notifies. Add a spawn-capable rule or an author to that list only for
   repositories and people you would run unattended.
-- Alerts are thin: names, states, task titles and links, never descriptions,
-  comments or message text.
+- Alerts are thin: names, states, task titles, email subjects and links. An
+  email subject is cleaned and capped like a task title (one line,
+  `title_max_chars`). Alerts never carry descriptions, comments, email
+  bodies, senders or Slack message text. `dispatch messages`, which lists
+  subjects and senders, is refused inside any agent session except the
+  verified dispatcher; it is allowed from your own shell.
+- Email subjects also appear in the notify log, which no retention setting
+  prunes. `dispatch.db` keeps the subject and sender of every recorded item,
+  including ignored ones, so `dispatch messages --all` can show what was
+  ignored.
 - The dispatcher is trusted like you: run it only where you would run an
   unattended session of your own. The authority model does not defend
   against another process of your OS user, and neither does the check that

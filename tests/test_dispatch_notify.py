@@ -672,3 +672,127 @@ def test_with_no_alerting_notifier_there_is_nothing_to_retry():
 
 def test_the_log_notifier_is_a_record_not_an_alert():
     assert notify.LogNotifier.alerts is False
+
+
+ITEMS = (
+    ("Server down: web-1", "https://example.com/m/1"),
+    ("Disk full: web-2", ""),
+)
+
+
+def test_notification_items_default_empty():
+    n = Notification("s", "done", "T", "u")
+    assert n.items == ()
+    assert n.more == 0
+
+
+def test_deliver_cleans_item_titles_and_blanks_bad_urls():
+    seen = []
+
+    class Spy:
+        name = "spy"
+
+        def send(self, notification):
+            seen.append(notification)
+
+    items = (
+        ("line one\r\nline\x07 two", "https://example.com/1"),
+        ("x" * 200, "javascript:alert(1)"),
+        ("far", "https://example.com/" + "a" * 3000),
+    )
+    notify.deliver(
+        [Spy()], Notification("s", "needs you", "3 messages", "", items=items, more=-4),
+        max_chars=40,
+    )
+    got = seen[0]
+    assert got.more == 0
+    assert len(got.items) == 3
+    assert "\n" not in got.items[0][0] and "\r" not in got.items[0][0]
+    assert "\x07" not in got.items[0][0]
+    assert got.items[0][1] == "https://example.com/1"
+    assert got.items[1][0] == "x" * 40 + "..."
+    assert got.items[1][1] == ""
+    assert got.items[2] == ("far", "")
+
+
+def test_log_lists_items_and_more(tmp_path):
+    path = tmp_path / "d.log"
+    fixed = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    LogNotifier(path, now=lambda: fixed).send(
+        Notification(None, "needs you", "5 messages", "", items=ITEMS, more=3)
+    )
+    stamp = "2026-01-02T03:04:05.000000Z"
+    assert path.read_text().splitlines() == [
+        f"{stamp} needs you session=- title=5 messages url=",
+        f'{stamp}   - "Server down: web-1"',
+        f"{stamp}     link: https://example.com/m/1",
+        f'{stamp}   - "Disk full: web-2"',
+        f"{stamp}   3 more: agent-bus dispatch messages",
+    ]
+
+
+def test_email_plain_and_html_with_items_and_more():
+    n = Notification(None, "needs you", "5 messages", "", items=ITEMS, more=3)
+    message = _mail(n)
+    plain = message.get_body(preferencelist=("plain",)).get_content().splitlines()
+    assert plain == [
+        "Session: -",
+        "State: needs you",
+        "Task: 5 messages",
+        '- "Server down: web-1"',
+        "  link: https://example.com/m/1",
+        '- "Disk full: web-2"',
+        "3 more: agent-bus dispatch messages",
+    ]
+    body = message.get_body(preferencelist=("html",)).get_content()
+    assert (
+        '<li>Server down: web-1<br>link: '
+        '<a href="https://example.com/m/1">https://example.com/m/1</a></li>'
+    ) in body
+    assert "<li>Disk full: web-2</li>" in body
+    assert "<p>3 more: agent-bus dispatch messages</p>" in body
+
+
+def test_email_html_escapes_item_titles():
+    n = Notification("s", "done", "T", "", items=(("<b>x</b>", "https://example.com/?a=1&b=2"),))
+    body = _mail(n).get_body(preferencelist=("html",)).get_content()
+    assert "<b>" not in body
+    assert "&lt;b&gt;x&lt;/b&gt;" in body
+    assert 'href="https://example.com/?a=1&amp;b=2"' in body
+
+
+def test_a_subject_that_looks_like_a_link_is_quoted_apart_from_the_real_link(tmp_path):
+    subject = "Invoice (https://example.com/pay)"
+    real = "https://mail.example.com/m/9"
+    n = Notification(None, "needs you", "2 messages", "", items=((subject, real),))
+    path = tmp_path / "d.log"
+    LogNotifier(path).send(n)
+    lines = path.read_text().splitlines()
+    assert lines[1].endswith(f'- "{subject}"') and "link:" not in lines[1]
+    assert lines[2].endswith(f"link: {real}")
+    message = _mail(n)
+    plain = message.get_body(preferencelist=("plain",)).get_content().splitlines()
+    assert f'- "{subject}"' in plain and f"  link: {real}" in plain
+    body = message.get_body(preferencelist=("html",)).get_content()
+    assert f'<li>{subject}<br>link: <a href="{real}">{real}</a></li>' in body
+    assert 'href="https://example.com/pay"' not in body
+
+
+def test_email_empty_url_has_no_empty_parentheses_or_link_line():
+    message = _mail(Notification("s", "done", "T", ""))
+    body = message.get_body(preferencelist=("html",)).get_content()
+    assert "Task: T" in body
+    assert "()" not in body
+    plain = message.get_body(preferencelist=("plain",)).get_content()
+    assert "Link:" not in plain
+
+
+def test_macos_and_linux_argv_carry_no_item_titles():
+    n = Notification("s1", "needs you", "3 messages", "", items=ITEMS, more=1)
+    mac, lin = FakeRun(), FakeRun()
+    MacosNotifier(MACOS_CFG, run=mac, platform="darwin").send(n)
+    LinuxNotifier(LINUX_CFG, run=lin, platform="linux", which=_have, env=_DESKTOP).send(n)
+    assert "needs you: 3 messages" in mac.calls[0][0]
+    assert "needs you: 3 messages" in lin.calls[0][0]
+    for call in (mac.calls[0][0], lin.calls[0][0]):
+        assert not any("web-1" in arg or "web-2" in arg for arg in call)

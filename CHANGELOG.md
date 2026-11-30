@@ -3,6 +3,31 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
+## Unreleased
+
+### Changed
+
+- Message alerts are titled with the email subject (one line, capped at
+  `title_max_chars` like a task title) instead of the rule name. Slack alerts
+  keep the rule name. A reply-draft alert starts with the draft id
+  (`#3: subject`).
+  Alerts still never carry a body, a sender or Slack text.
+- Several message alerts of one source and state in the same run arrive as
+  one summary (`3 messages`) that lists up to
+  `dispatch.alert_digest_max_items` titles in the email and the log. Incident
+  alerts are still sent at once, one each.
+- The email notifier no longer prints empty brackets after a title that has
+  no link.
+
+### Added
+
+- `agent-bus dispatch messages` lists the recorded messages that alerted you,
+  with sender, subject and link (`--all`, `--source`, `--limit`, `--json`).
+  It is refused inside any agent session except the verified dispatcher.
+- `dispatch.alert_digest_max_items` (default `20`).
+- `dispatch.db` step 7: the subject and sender of each recorded message
+  (owner-only, like the rest of the database).
+
 ## 0.8.0
 
 agent-bus can now start, track and resume agent sessions, and an optional

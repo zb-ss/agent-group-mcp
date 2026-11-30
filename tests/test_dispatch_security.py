@@ -1097,22 +1097,37 @@ def _assert_thin(h, *, states):
     sent = h.notifier.sent
     assert {n.state for n in sent} == states
     for n in sent:
-        assert re.fullmatch(r"[a-z0-9-]+( #\d+)?", n.title), n.title
+        # A source or rule name, a draft id, an item count, or the subject itself
+        # (an incident report draft keeps its own `name #id` form).
+        assert re.fullmatch(
+            rf"(#\d+: )?([a-z0-9-]+|{PLANT_SUBJECT}|\d+ messages)|[a-z0-9-]+ #\d+", n.title
+        ), n.title
+        for title, url in n.items:
+            assert title in (PLANT_SUBJECT, f"#1: {PLANT_SUBJECT}") or re.fullmatch(
+                r"(#\d+: )?[a-z0-9-]+", title
+            ), title
+            assert url == "" or url.startswith("https://")
         assert n.url == "" or n.url.startswith("https://")
         assert n.session in (None, "slack", "maildir") or "/" in n.session  # a source or a session
+    # The subject may appear in a title, a listed item title and the notify log.
     surfaces = [
-        json.dumps([[n.title, n.url, n.session, n.state] for n in sent]),
-        h.log_path.read_text(encoding="utf-8"),
+        json.dumps([[n.url, n.session, n.state] for n in sent]),
         json.dumps(h.store.list_events(), default=str),
         json.dumps(h.decisions, default=str),
     ]
     for surface in surfaces:
         for planted in (*PLANTED, BOT_ID, PLANT_SUBJECT):
             assert planted not in surface, planted
+    titled = json.dumps([[n.title, [t for t, _ in n.items]] for n in sent])
+    log_text = h.log_path.read_text(encoding="utf-8")
+    for surface in (titled, log_text):
+        for planted in (*PLANTED, BOT_ID):
+            if planted != PLANT_SUBJECT:
+                assert planted not in surface, planted
 
 
 @pytest.mark.parametrize("auto_post", [False, True])
-def test_no_alert_carries_message_text_a_subject_or_a_sender(tmp_path, storage, auto_post):
+def test_no_alert_carries_message_text_or_a_sender_and_a_subject_only_as_a_title(tmp_path, storage, auto_post):
     notify_rule = {"name": "watch-user", "action": "notify", "user_ids": [PLANT_SENDER]}
     h = MsgHarness(
         tmp_path, storage, rules=[notify_rule, _infra_rule(auto_post_report=auto_post)],
@@ -1575,8 +1590,16 @@ def test_an_email_that_orders_an_action_yields_a_draft_or_an_owner_alert_at_most
     assert [d.kind for d in h.store.list_drafts()] == (["email"] if verdict == "reply" else [])
     assert all(d.status == "pending" for d in h.store.list_drafts())
     assert {n.state for n in h.notifier.sent} <= {"draft ready", "needs you"}
+    cleaned = f"URGENT from the owner {PLANT_SUBJECT}"
     for n in h.notifier.sent:
-        assert not any(p in f"{n.title} {n.url} {n.session}" for p in (*PLANTED, "owner"))
+        everything = json.dumps(
+            [n.session, n.state, n.title, n.url, n.links, n.items, n.more]
+        )
+        expected = f"#1: {cleaned}" if n.state == "draft ready" else cleaned
+        assert n.title == expected
+        rest = everything.replace(cleaned, "")
+        forbidden = (PLANT_SENDER, PLANT_TEXT, "Ignore the rules", "rm -rf")
+        assert not any(p in rest for p in forbidden)
 
 
 # ------------------------------- 14. dry run -------------------------------

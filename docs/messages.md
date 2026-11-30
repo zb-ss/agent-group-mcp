@@ -172,6 +172,22 @@ or repeat message must yield the same `key` as the alert.
 A `respond` rule without `lifecycle` keeps one incident per rule and
 channel until it is closed or expires.
 
+## Seeing which messages an alert meant
+
+```
+agent-bus dispatch messages [--all] [--source NAME] [--limit N] [--json]
+```
+
+This lists the recorded message items, newest first, with the columns local
+time, source, result, rule, from, subject and link. By default it lists the
+items that alerted you (results `needs_owner`, `scan_failed`, `notified` and
+`drafted`); `--all` lists every result. `--source` keeps one source and
+`--limit` the newest N. Items recorded before the upgrade show `-` for sender
+and subject. The list is bounded by `dispatch.message_retention_days`.
+Subjects and senders are untrusted text: the output is for the terminal, so
+do not paste it into a prompt. The command is refused inside any agent
+session except the verified dispatcher; it is allowed from your own shell.
+
 ## Email (Maildir)
 
 The `maildir` source reads mail that a sync tool such as `mbsync` already
@@ -208,7 +224,7 @@ sync tool on its own schedule, at least as often as the source's schedule.
 | `skip_bulk` | Skip mail with bulk or list headers (`true`) |
 | `initial_lookback_minutes` | On the first run, how far back to read; `0` starts from now (`0`) |
 | `max_items_per_run` / `max_body_chars` | Bounds per run and per message body (`50`, `4000`) |
-| `link_template` | `https://` link with `{message_id}`, used in alerts; without it an alert has no link (`null`) |
+| `link_template` | `https://` link with `{message_id}`, used in alerts; without it an alert has no link (`null`), and the alert and `dispatch messages` identify the email by its subject and sender |
 | `default_action` | Action when no rule matches: `ignore`, `notify` or `draft` (`draft`) |
 | `rules` | Ordered rules with `name`, `action`, and any of `from` (patterns on the sender address), `folder` (list of folder names), `subject` and `text` (patterns) |
 

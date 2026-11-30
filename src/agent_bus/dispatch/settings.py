@@ -65,6 +65,7 @@ _TOP_SCHEMA = {
     "resume_max_transcript_mb": (_is_non_negative_number, "a number >= 0", False),
     "bus_sender": (lambda v: _is_str(v) and bool(v), "a non-empty string", False),
     "title_max_chars": (lambda v: _is_int(v) and v >= 0, "an integer >= 0", False),
+    "alert_digest_max_items": (lambda v: _is_int(v) and v >= 1, "an integer >= 1", False),
     "overlap_max_items": (lambda v: _is_int(v) and v >= 0, "an integer >= 0", False),
     "fetch_timeout_seconds": (_is_number, "a number", False),
     "handoff_channel": (_is_str, "a string", False),

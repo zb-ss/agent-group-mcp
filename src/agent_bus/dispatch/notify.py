@@ -1,6 +1,7 @@
-"""Notifiers: thin messages (session, state, title, link, session links) to
-log, macOS, Linux desktop, email. The log line and the email carry the session
-links; the desktop banners stay one line. The email is multipart: plain text
+"""Notifiers: thin messages (session, state, title, link, session links, and
+the listed items of a summary) to log, macOS, Linux desktop, email. The log and
+the email carry the session links and the listed items; the desktop banners
+stay one line. The email is multipart: plain text
 plus HTML with clickable, escaped anchors.
 
 Desktop notifiers are best-effort: a banner that fails is reported as a warning
@@ -10,6 +11,7 @@ daemon does not retry (and fail) every alert on every run."""
 from __future__ import annotations
 
 import html
+import json
 import os
 import shutil
 import smtplib
@@ -28,6 +30,7 @@ from ..storage import TIMESTAMP_FORMAT
 from .model import clean_text
 
 URL_MAX_CHARS = 2048  # protocol-ish bound on a link, not a tunable
+MORE_HINT = "{count} more: agent-bus dispatch messages"
 
 
 class NotifyError(Exception):
@@ -41,6 +44,23 @@ class Notification:
     title: str
     url: str
     links: tuple[tuple[str, str], ...] = ()
+    # A summary's listed items as (title, url); url is "" for an item without a link.
+    items: tuple[tuple[str, str], ...] = ()
+    # Items the summary counts but does not list.
+    more: int = 0
+
+
+def _item_lines(n: Notification) -> list[str]:
+    # The title is sender-written: quoted, and the link is on its own labelled
+    # line, so a subject cannot pass off a URL of its own as ours.
+    lines: list[str] = []
+    for title, url in n.items:
+        lines.append(f"- {json.dumps(title, ensure_ascii=False)}")
+        if url:
+            lines.append(f"  link: {url}")
+    if n.more > 0:
+        lines.append(MORE_HINT.format(count=n.more))
+    return lines
 
 
 class Notifier(Protocol):
@@ -68,7 +88,10 @@ class LogNotifier:
         if notification.links:
             line += " links=" + " ".join(url for _, url in notification.links)
         line += "\n"
-        # The log holds task titles and links, so it is owner-only like the prompts.
+        for item_line in _item_lines(notification):
+            line += f"{stamp}   {item_line}\n"
+        # The log holds task titles, email subjects and links, so it is owner-only
+        # like the prompts.
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(self._path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
@@ -229,8 +252,12 @@ class EmailNotifier:
         message["Subject"] = f"{self._cfg['subject_prefix']} {n.state}: {n.title}"
         plain = (
             f"Session: {n.session or '-'}\nState: {n.state}\n"
-            f"Task: {n.title}\nLink: {n.url}\n"
+            f"Task: {n.title}\n"
         )
+        if n.url:
+            plain += f"Link: {n.url}\n"
+        for item_line in _item_lines(n):
+            plain += item_line + "\n"
         for label, url in n.links:
             plain += f"{label or 'Link'}: {url}\n"
         message.set_content(plain)
@@ -242,8 +269,26 @@ class EmailNotifier:
         esc = html.escape
         if links.is_web_url(n.url):
             task = f'<a href="{esc(n.url, quote=True)}">{esc(n.title)}</a>'
-        else:
+        elif n.url:
             task = f"{esc(n.title)} ({esc(n.url)})"
+        else:
+            task = esc(n.title)
+        listed = ""
+        if n.items:
+            entries = "".join(
+                "<li>"
+                + esc(title)
+                + (
+                    f'<br>link: <a href="{esc(url, quote=True)}">{esc(url)}</a>'
+                    if links.is_web_url(url)
+                    else ""
+                )
+                + "</li>"
+                for title, url in n.items
+            )
+            listed = f"<ul>{entries}</ul>"
+        if n.more > 0:
+            listed += f"<p>{esc(MORE_HINT.format(count=n.more))}</p>"
         items = "".join(
             # The anchor text is the URL itself, so a label cannot hide
             # where the link goes.
@@ -254,7 +299,7 @@ class EmailNotifier:
         listing = f"<ul>{items}</ul>" if items else ""
         return (
             f"<html><body><p>Session: {esc(n.session or '-')}<br>"
-            f"State: {esc(n.state)}<br>Task: {task}</p>{listing}</body></html>"
+            f"State: {esc(n.state)}<br>Task: {task}</p>{listed}{listing}</body></html>"
         )
 
     def send(self, notification: Notification) -> None:
@@ -329,6 +374,8 @@ def deliver(
         title=clean_text(notification.title, max_chars),
         url=clean_text(notification.url, URL_MAX_CHARS),
         links=_safe_links(notification.links),
+        items=_safe_items(notification.items, max_chars),
+        more=max(0, notification.more),
     )
     errors: list[str] = []
     required = [n for n in notifiers if _alerts(n) and not _is_desktop(n)]
@@ -356,6 +403,19 @@ def _safe_links(pairs: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]
         if len(kept) == links.MAX_LINKS:
             break
     return tuple(kept)
+
+
+def _safe_items(
+    pairs: Sequence[tuple[str, str]], max_chars: int
+) -> tuple[tuple[str, str], ...]:
+    """Clean every listed title; a bad link is blanked, the item is kept."""
+    return tuple(
+        (
+            clean_text(title, max_chars),
+            url if links.is_web_url(url) and len(url) <= URL_MAX_CHARS else "",
+        )
+        for title, url in pairs
+    )
 
 
 def _alerts(notifier: Notifier) -> bool:
