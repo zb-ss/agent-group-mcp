@@ -149,7 +149,7 @@ def test_to_dict_has_exactly_the_documented_keys(storage, fake_procs):
         "name", "group", "client", "label", "state", "reported_state",
         "state_at", "live", "spawned", "last_seen", "topic", "pending_count",
         "repo_path", "repo_id", "work_dir", "tmux_session", "tmux_window",
-        "model", "remote", "links", "role",
+        "model", "remote", "links", "role", "session_title",
     ])
 
 
@@ -339,3 +339,24 @@ def test_links_come_before_the_resume_line():
     lines = _text([row]).splitlines()
     assert lines[2] == "        Remote: https://example.com/r"
     assert lines[3].lstrip().startswith("resume:")
+
+
+def test_resume_line_names_the_stored_title():
+    clients = {"claude": {"resume": ["claude", "--resume", "{title}"]}}
+    title = "asana-1200000000000001-report-export"
+    text = _text([_row_of(session_title=title)], clients)
+    assert f"resume: cd /repo/shared && claude --resume {title}" in text
+    assert "claude --resume fix" in _text([_row_of()], clients)  # no stored title: the label
+
+
+def test_status_json_carries_the_session_title(storage, capsys):
+    import json
+
+    from agent_bus import cli
+
+    storage.record_spawn(_record(
+        spawned_at=_ts(1), session_title="asana-1200000000000001-report-export"))
+    assert cli.main(["status", "--json"]) == 0
+    rows = [r for r in json.loads(capsys.readouterr().out) if r["spawned"]]
+    assert rows[0]["session_title"] == "asana-1200000000000001-report-export"
+    assert rows[0]["resume"].endswith("claude --resume asana-1200000000000001-report-export")

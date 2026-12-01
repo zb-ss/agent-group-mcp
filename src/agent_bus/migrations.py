@@ -261,6 +261,12 @@ def _add_authority_name(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "authorities", "name", "TEXT")
 
 
+def _add_spawn_session_title(conn: sqlite3.Connection) -> None:
+    """`spawns.session_title`: the exact title the spawn gave the client's
+    session. NULL means the label named it (or written by an older binary)."""
+    _add_column_if_missing(conn, "spawns", "session_title", "TEXT")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "base tables (0.4.x schema)", _create_base_tables),
     Migration(2, "group addressing columns", _add_group_addressing_columns),
@@ -270,6 +276,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "session links", _add_session_links),
     Migration(7, "message authority, spawn roles and authority tokens", _add_authority),
     Migration(8, "authority session address", _add_authority_name),
+    Migration(9, "spawn session title", _add_spawn_session_title),
 )
 
 

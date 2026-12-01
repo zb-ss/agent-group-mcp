@@ -87,6 +87,7 @@ class StatusRow:
     # tuple of {"label", "url"} dicts the session attached
     links: tuple = ()
     role: str | None = None
+    session_title: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -157,6 +158,7 @@ def collect(
             remote=record.remote if record else None,
             links=tuple(agent.link_list),
             role=record.role if record else None,
+            session_title=record.session_title if record else None,
         ))
 
     for name, record in spawns.items():
@@ -186,6 +188,7 @@ def collect(
             model=record.model,
             remote=record.remote,
             role=record.role,
+            session_title=record.session_title,
         ))
 
     if not include_ended:
@@ -221,7 +224,8 @@ def resume_line(row: StatusRow, clients: Mapping | None) -> str | None:
         return None
     try:
         return resume_command(
-            template, label=row.tmux_window, work_dir=row.work_dir, client=row.client
+            template, label=row.tmux_window, work_dir=row.work_dir, client=row.client,
+            title=row.session_title,
         )
     except ConfigError as exc:
         sys.stderr.write(f"agent-bus: warning: {exc}\n")

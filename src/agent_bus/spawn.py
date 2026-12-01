@@ -65,6 +65,8 @@ class SpawnRequest:
     remote: bool = True
     dry_run: bool = False
     role: str | None = None
+    # the session title shown by the client (`{title}`); None uses the label
+    title: str | None = None
     # (variable name, 0600 file holding its value) pairs, see render_command
     secret_env: tuple[tuple[str, Path], ...] = ()
 
@@ -231,7 +233,8 @@ def _model_env(
 
 
 def resume_command(
-    template: Mapping, *, label: str, work_dir: str, client: str | None = None
+    template: Mapping, *, label: str, work_dir: str, client: str | None = None,
+    title: str | None = None,
 ) -> str | None:
     """The shell line that reopens a spawned session from its own folder, built
     from the client's `resume` template; None when the client has none. The
@@ -239,13 +242,13 @@ def resume_command(
     fragment = _fragment(template, "resume", client)
     if not fragment:
         return None
-    values = {"label": label, "dir": work_dir}
+    values = {"label": label, "title": title or label, "dir": work_dir}
     try:
         argv = [token.format_map(values) for token in fragment]
     except (KeyError, IndexError, ValueError, AttributeError) as exc:
         raise ConfigError(
             f"spawn.clients.{client or '?'}.resume: cannot fill the template "
-            f"({type(exc).__name__}: {exc}); placeholders are {{label}}, {{dir}}"
+            f"({type(exc).__name__}: {exc}); placeholders are {{label}}, {{title}}, {{dir}}"
         ) from exc
     return f"cd {shlex.quote(work_dir)} && {shlex.join(argv)}"
 
@@ -729,10 +732,12 @@ def _link_values(clone: Path, work_dir: Path) -> dict[str, str]:
 
 
 def find_resumable(
-    client: str, *, cfg: Mapping, clone: Path, work_dir: Path, label: str
+    client: str, *, cfg: Mapping, clone: Path, work_dir: Path, label: str,
+    title: str | None = None,
 ) -> ResumableSession | None:
-    """The client's session named `label` that ran in `work_dir`, found through
-    the client's `transcripts` pattern; None when the client has none."""
+    """The client's session named `title` (what the spawn stored) or `label` that
+    ran in `work_dir`, found through the client's `transcripts` pattern; None
+    when the client has none."""
     pattern = (cfg["spawn"]["clients"].get(client) or {}).get("transcripts")
     if not pattern:
         return None
@@ -745,7 +750,9 @@ def find_resumable(
             f"({type(exc).__name__}: {exc}); placeholders are "
             f"{', '.join('{' + k + '}' for k in values)}"
         ) from exc
-    return clients.find_session(client, [Path(p) for p in glob.glob(filled)], label=label)
+    return clients.find_session(
+        client, [Path(p) for p in glob.glob(filled)], label=label, title=title
+    )
 
 
 def _render_link(client: str, entry: Mapping, values: Mapping[str, str]) -> tuple[Path, Path]:
@@ -810,6 +817,7 @@ class _Checked:
     template: Mapping
     label: str
     prompt_file: Path
+    title: str = ""
 
 
 def _validate_request(request: SpawnRequest, spawn_cfg: Mapping) -> _Checked:
@@ -833,6 +841,7 @@ def _validate_request(request: SpawnRequest, spawn_cfg: Mapping) -> _Checked:
         label = identity.normalize_label(request.name)
     except identity.InvalidNameError as exc:
         raise SpawnError(str(exc), EXIT_USAGE) from exc
+    title = _checked_title(request.title, label)
     prompt_file = Path(request.prompt_file).expanduser()
     if not prompt_file.is_file():
         raise SpawnError(f"prompt file {request.prompt_file} is not a file", EXIT_USAGE)
@@ -851,7 +860,26 @@ def _validate_request(request: SpawnRequest, spawn_cfg: Mapping) -> _Checked:
         raise SpawnError(
             f"--worktree base ref {request.worktree!r} must not start with '-'", EXIT_USAGE
         )
-    return _Checked(template, label, prompt_file.resolve())
+    return _Checked(template, label, prompt_file.resolve(), title)
+
+
+MAX_TITLE_CHARS = 200
+_TITLE_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def _checked_title(title: str | None, label: str) -> str:
+    """The session title for `{title}`: the label unless a caller gave one. It is
+    rendered raw into the client's command line, so only a normalised slug
+    (lowercase letters, digits and inner dashes) is accepted."""
+    if title is None:
+        return label
+    if len(title) > MAX_TITLE_CHARS or not _TITLE_RE.fullmatch(title) or title.endswith("-"):
+        raise SpawnError(
+            f"session title {title!r} must be lowercase letters, digits and dashes "
+            f"(at most {MAX_TITLE_CHARS} characters), not starting or ending with '-'",
+            EXIT_USAGE,
+        )
+    return title
 
 
 def _check_prompt_start(prompt_file: Path) -> None:
@@ -877,8 +905,8 @@ def _command_values(
     request: SpawnRequest, checked: _Checked, *, address: str, repo: str, work_dir: str
 ) -> dict[str, str]:
     values = {
-        "name": request.name, "label": checked.label, "address": address,
-        "repo": repo, "dir": work_dir, "prompt_file": str(checked.prompt_file),
+        "name": request.name, "label": checked.label, "title": checked.title,
+        "address": address, "repo": repo, "dir": work_dir, "prompt_file": str(checked.prompt_file),
     }
     if request.model is not None:
         values["model"] = request.model
@@ -966,6 +994,16 @@ def _compose_address(
         raise SpawnError(f"cannot address the session: {exc}", EXIT_FAILED) from exc
 
 
+def session_address(client: str, clone: Path, label: str, *, storage: Storage) -> str:
+    """The bus address a session of `client` labelled `label` joins under when it
+    runs in `clone`: the rule `spawn` uses (the folder's own wiring, else the
+    roster, else the folder's name). Raises SpawnError when none can be formed."""
+    request = SpawnRequest(
+        repo=str(clone), client=client, name=label, prompt_file=Path(os.devnull)
+    )
+    return _compose_address(request, clone, label, storage=storage, notes=[])
+
+
 def _prepare_work_dir(
     request: SpawnRequest, clone: Path, group: str, label: str, *,
     cfg: Mapping, run: commands.Runner, notes: list[str],
@@ -1011,7 +1049,7 @@ def _register_and_launch(
         prompt_file=str(checked.prompt_file),
         tmux_session=result.tmux_session, tmux_window=result.tmux_window,
         remote=request.remote and checked.template.get("remote") is not None, spawned_at=stamp,
-        role=request.role,
+        role=request.role, session_title=request.title,
     ))
     # The caller's own bus identity must not reach a tmux server this call may
     # create: its login shells would inherit it. The command sets these itself.
@@ -1172,6 +1210,7 @@ class ResumeRequest:
     repo_path: Path
     prompt_file: Path
     session_id: str | None = None
+    title: str | None = None
     model: str | None = None
     remote: bool = True
     dry_run: bool = False
@@ -1197,9 +1236,9 @@ def resume(
         raise SpawnError(f"{request.address} is already running", EXIT_FAILED)
     stamp = (now or datetime.now(timezone.utc)).strftime(storage_mod.TIMESTAMP_FORMAT)
     values = {
-        "name": checked.label, "label": checked.label, "address": request.address,
-        "repo": identity.parse(request.address).group, "dir": str(work_dir),
-        "prompt_file": str(checked.prompt_file),
+        "name": checked.label, "label": checked.label, "title": checked.title,
+        "address": request.address, "repo": identity.parse(request.address).group,
+        "dir": str(work_dir), "prompt_file": str(checked.prompt_file),
     }
     if request.session_id is not None:
         values["session_id"] = request.session_id
@@ -1231,7 +1270,7 @@ def resume(
     spawn_request = SpawnRequest(
         repo=str(repo_path), client=request.client, name=checked.label,
         prompt_file=checked.prompt_file, model=request.model, worktree=None,
-        remote=request.remote,
+        remote=request.remote, title=request.title,
     )
     return _register_and_launch(
         spawn_request, result, storage=storage, spawn_cfg=spawn_cfg, run=run, env=env,
@@ -1271,4 +1310,6 @@ def _validate_resume(request: ResumeRequest, spawn_cfg: Mapping) -> tuple[_Check
         raise SpawnError(
             f"cannot resume {request.address}: its working folder {request.work_dir} is gone"
         )
-    return _Checked(template, label, prompt_file.resolve()), handle
+    return _Checked(
+        template, label, prompt_file.resolve(), _checked_title(request.title, label)
+    ), handle

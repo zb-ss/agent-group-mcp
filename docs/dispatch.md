@@ -21,11 +21,16 @@ It works in one of two modes:
   whose type has the action `spawn` is handed to the dispatcher as one
   structured bus message. The dispatcher decides per candidate: start a new
   session, resume or message an existing one, skip, or ask you. The next
-  run carries the decision out.
+  run carries the decision out. When the task already has work you started
+  yourself, the candidate lists it (see *Existing work*).
 - **Without a dispatcher**, with triage off, when the dispatcher cannot be
   messaged, or when a candidate has waited longer than
   `dispatch.triage.fallback_after_minutes`, the timer decides by the fixed
-  rules alone.
+  rules alone. Before it starts a session it looks for existing work on the
+  task. When exactly one session of yours can be continued, dispatch
+  continues it (a bus message to a live session, a reopened ended Claude
+  Code session) instead of starting a second one. When nothing can be
+  continued, nothing new starts and you get an `existing work found` alert.
 
 A dry run changes nothing in either mode: no bus message, no state written,
 no session started.
@@ -41,15 +46,16 @@ One run does, in order:
 7. Maps each Asana task to a repo through `projects`: the repo comes from the first of the task's memberships whose project id is a key of `projects`. A task can sit in several projects at once, so map only the projects that belong to one repo and leave shared process projects (a board every repo uses, for example) unmapped; a rule's `project` scope is separate from this mapping and can name such a shared project. A task in no configured project is ignored and not stored, unless the source lists `unmapped_repos` and a dispatcher runs (see [The dispatcher](dispatcher.md)); then it can become a candidate.
 8. Classifies the task: rules are tried in order and the first match wins.
 9. Spawns a session with a prompt rendered from a playbook, or notifies only, according to the action of the task's type. With a running dispatcher a spawn-action task is handed to the dispatcher instead (result `delegated`; `would_delegate` in a dry run) and starts once the dispatcher has decided.
-10. Closes idle windows (see *Window cleanup* in [Dispatched sessions](dispatch-sessions.md)), after the tasks.
-11. Releases the lock. The scanner's batches (see [Scanner, drafts and incidents](scanner.md)) run after that, under their own lock, so a slow model run never delays alert polling. That lock is taken on every real run, because the scan phase also retries undelivered alerts.
+10. On a real run inside working hours (or with `--ignore-hours`), when dispatch mail to the dispatcher has been unread for `dispatcher.nudge_after_minutes`, types one fixed line into the dispatcher's tmux window to wake it (see [The dispatcher](dispatcher.md#triage)).
+11. Closes idle windows (see *Window cleanup* in [Dispatched sessions](dispatch-sessions.md)), after the tasks.
+12. Releases the lock. The scanner's batches (see [Scanner, drafts and incidents](scanner.md)) run after that, under their own lock, so a slow model run never delays alert polling. That lock is taken on every real run, because the scan phase also retries undelivered alerts.
 
 ```bash
 agent-bus dispatch run [--dry-run] [--json] [--ignore-hours]
 agent-bus dispatch status [--json]
 agent-bus dispatch approve <task-id>
 agent-bus dispatch candidates [--json]
-agent-bus dispatch decide <task-id> --action start|resume|skip|ask [--source S] [--reason TEXT] [--repo REPO] [--client C] [--model M] [--clone]
+agent-bus dispatch decide <task-id> --action start|resume|skip|ask [--source S] [--reason TEXT] [--repo REPO] [--client C] [--model M] [--clone] [--session REF]
 agent-bus dispatch drafts list [--all] [--json]
 agent-bus dispatch drafts show <id> [--json]
 agent-bus dispatch drafts edit <id> --file FILE
@@ -125,6 +131,8 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `working_hours.days` / `start` / `end` | Days and local time window in which runs act (`mon`-`fri`, `09:00`-`19:00`) |
 | `label.template` | Session label template (`t{gid_suffix}-{slug}`) |
 | `label.gid_suffix_length` | Characters of the task id used for `{gid_suffix}` (`8`) |
+| `session_title.template` | Title the client shows for the session (`{source}-{gid}-{slug}`); placeholders `{source}`, `{gid}`, `{gid_suffix}`, `{slug}`, `{type}`, `{label}`. The slug comes from the full task title |
+| `session_title.max_chars` | Cap on the title, cut at a dash when possible (`80`, from 24 to 200) |
 | `handoff_channel` | Handoff channel name given to the session (`{label}`) |
 | `templates_dir` | Directory of playbook files that override the built-ins (`null`) |
 | `prompts_dir` | Where rendered prompt files are written (`dispatch-prompts` beside the database) |
@@ -132,7 +140,7 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `alert_digest_max_items` | Most message titles one summary alert lists; the rest are counted with a pointer to `agent-bus dispatch messages` (`20`) |
 | `overlap_max_items` | Cap on the list of other in-flight or handled tasks of the same project (`10`) |
 | `fetch_timeout_seconds` | Timeout for `git fetch` before a spawn (`120`) |
-| `notify_on` | Which events notify: `waiting`, `done`, `ended`, `spawn_failed`, `notify`, `needs_approval`, `worktree_removed`, and the message events `message`, `draft_ready`, `needs_owner`, `incident_opened`, `incident_closed`, `incident_report` (all thirteen). A config that sets `notify_on` itself must list every event it wants, see *Alerts* |
+| `notify_on` | Which events notify: `waiting`, `done`, `ended`, `spawn_failed`, `notify`, `needs_approval`, `worktree_removed`, and the message events `message`, `draft_ready`, `needs_owner`, `incident_opened`, `incident_closed`, `incident_report`, and `existing_work` (all fourteen). A config that sets `notify_on` itself must list every event it wants, see *Alerts* |
 | `schedule_tolerance_seconds` | Slack allowed before a source counts as due, so a timer that fires a little early still runs it (`30`) |
 | `message_retention_days` | Days a seen message item is kept before a real run prunes it; items a pending or sending draft or an open incident refers to are kept (`30`) |
 | `drafts.sending_stale_minutes` | Minutes after which a draft still `sending` counts as stale, and `drafts reset` may move it back to `pending` (`30`) |
@@ -143,8 +151,21 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `dispatcher.playbook` | Playbook name for its prompt (`dispatcher`) |
 | `dispatcher.remote` | Turn the client's Remote Control on (`true`) |
 | `dispatcher.keep_alive` | A real `dispatch run` starts the dispatcher when none runs; it acts only inside working hours (or with `--ignore-hours`) and never in a dry run; a start failure is a warning and the run continues with the fixed rules (`false`) |
+| `dispatcher.nudge_after_minutes` | Type one fixed line into the dispatcher's tmux window when dispatch mail to it has been unread this long (`10`; `null` turns the nudge off) |
+| `dispatcher.nudge_every_minutes` | At most one nudge per this many minutes (`30`) |
 | `triage.enabled` | Hand spawn-action tasks to a running dispatcher (`true`; inert while none runs) |
 | `triage.fallback_after_minutes` | A candidate the dispatcher has not decided after this many minutes is handled by the fixed rules (`60`; `null` turns the fallback off). An `ask` decision never falls back while the dispatcher runs |
+| `duplicates.enabled` | Look for existing work on a task before a session is started (`true`) |
+| `duplicates.sources` | Source types whose task id is searched (`["asana"]`). GitHub items are not searched: their id is an internal number that never appears in a title or channel name |
+| `duplicates.handoffs` / `duplicates.claude_titles` | Search handoff channel names, and Claude Code session titles (`true`, `true`) |
+| `duplicates.max_age_days` | Older channels, session files and ended sessions are ignored (`30`) |
+| `duplicates.handoff_dir` | Handoff store folder (`null`: `AGENT_HANDOFF_DIR`, else `$XDG_DATA_HOME/agent-handoffs`, else `~/.local/share/agent-handoffs`) |
+| `duplicates.claude_projects_dir` | Claude Code session folder (`null`: `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`) |
+| `duplicates.claude_tail_kb` | How much of the end of each session file is searched for its title (`512`) |
+| `duplicates.max_listed` | Matches listed in a candidate (`5`) |
+| `duplicates.continue_sessions` | Message or reopen the matched session (`true`); `false` only blocks the start and asks or alerts |
+| `duplicates.continue_playbook` | Playbook for the message or prompt sent to the owner's session when dispatch continues it (`continue`: says dispatch found the session already working on the task) |
+| `duplicates.resume_quiet_minutes` | A session whose file was written more recently than this is not reopened yet (`10`) |
 | `routing.enabled` | Choose client and model by the scoring policy (`false`) |
 | `routing.clients.<client>.weight` / `types` / `per_complexity` / `models` | Score parts of a client (`claude` 3/`{}`/1/`[]`, `codex` 2/`{}`/0/`[]`, `agy` 2/`{}`/0/`[]`); see *Routing* |
 | `routing.complexity.max` / `signals` | Highest complexity level and the signals that add to it (`5`, `[]`) |
@@ -200,6 +221,67 @@ An invalid value makes the config fail to load, naming the dotted key.
 | `timer.launchctl_bin` / `systemctl_bin` / `timeout_seconds` | Binaries and timeout used by `--load` and `--unload` |
 | `sources.<name>.*`, `scanner.*`, `incident.*` | Message sources, the scanner and incident sessions: one table each in *Slack*, *Email (Maildir)*, *Scanner* and *Incidents* |
 
+## Existing work
+
+Before dispatch starts a new session for a task, by any path, it looks for
+work on the task that it did not start. It searches, locally, for the task id
+(for Asana the task gid, for example `1200000000000001`) in:
+
+- the name, topic and links of the sessions on the bus,
+- the handoff channel names in every project of the handoff store,
+- Claude Code session titles, for example
+  `asana-1200000000000001-report-export`.
+
+The session, channel and title dispatch itself made for the task do not count.
+
+When exactly one matched session can be continued, dispatch continues it
+instead of starting a duplicate:
+
+- A session live on the bus (a running agent session of any client, or a
+  Claude Code session whose id a live bus session holds) gets the task as a
+  bus message from `dispatch.bus_sender`, with the `continue` playbook
+  (`dispatch.duplicates.continue_playbook`).
+- An ended Claude Code session is reopened with the client's `resume_prompt`
+  template (`claude --resume <session id> ...`) in a new tmux window, in the
+  folder the session file names, not the folder of the project map, with
+  the `continue` prompt.
+
+A session is not reopened when the bus cannot say it has ended (the
+live-session lookup fails, or a running session of that client has no session
+id on the bus), while its transcript was written in the last
+`duplicates.resume_quiet_minutes` (the run waits and tries again), when its
+folder is gone, when its transcript is over `resume_max_transcript_mb`, when
+its client has no `resume_prompt` (Codex, agy and opencode: only live
+sessions and handoff channels count), or when its folder opted out of the bus
+or is not wired for that client (run `agent-bus init` there to allow it).
+
+With only a handoff channel, several different sessions, or a session that
+cannot be continued, nothing new starts. A reachable dispatcher is asked;
+otherwise you get one `existing work found` alert per set of matches and the
+task is checked again every run. To go on you can let the dispatcher decide,
+continue the work yourself, or change the `duplicates` settings.
+
+With a reachable dispatcher it decides first: the candidate lists each match
+and `agent-bus dispatch decide TASK_ID --action resume --session REF`
+continues the named one (see [The dispatcher](dispatcher.md#triage)).
+Without one (triage off, fallback due, dispatcher unreachable) the single
+matched session is continued automatically.
+
+The continued session is stored on the task record, logged as an
+`existing_work` row with result `continued` in `agent-bus dispatch decisions`
+and shown by `agent-bus dispatch status` as a `continued:` line. Later
+follow-ups go to it. Reopening counts against the soft limit, the per-run
+limit and the spawn cap like any resume; a bus message does not. A messaged
+session is followed by its identity on the bus (its server process and
+address, then its session key), not by its name, so a rename does not lose it
+and a different session that takes the old name is never messaged for it. When
+that session ends, you get the `ended without done` alert and the follow-up is
+reopened through the same search. When the live sessions cannot be read, the
+run waits and tries again. The folder of a reopened session is stored apart
+from dispatch's own worktree, which cleanup keeps reaching. A search
+error is reported and never blocks a start. A dry run changes nothing and
+reports `would_message`, `would_resume` or `would_delegate`.
+
 ## Rules, types and actions
 
 A rule has a `type` and conditions; all conditions of a rule must hold.
@@ -231,6 +313,18 @@ The label is built from `label.template` with `{gid}`, `{gid_suffix}`,
 `{slug}` (from the title) and `{type}`. It is at most 24 characters and
 starts with a letter. The full task id goes into the prompt and the state
 file.
+
+The label stays short because it is also the bus address, the tmux window,
+the worktree folder and the branch. The client's session list (and Remote
+Control on the phone) shows a separate, longer **title** built from
+`session_title.template`, for example
+`asana-1200000000000001-report-export-for-the-finance-team`. Its slug is made
+from the full task title, the result is lowercase letters, digits and
+dashes, and it is cut to `session_title.max_chars` at a dash when possible.
+Task text never reaches a command line except as this slug. A task without
+usable title text falls back to the label. Dispatch's own sessions do not
+count as existing work whether they carry the title or (sessions started
+before titles existed) the label.
 
 ## Playbooks
 

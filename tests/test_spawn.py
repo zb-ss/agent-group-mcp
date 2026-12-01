@@ -125,7 +125,7 @@ def _render(client="claude", *, model=None, remote=True, name="fix-login",
             prompt_file="/tmp/p.txt", cfg=None, set_env=None, user_wired=False):
     cfg = cfg or config.defaults()
     sc = cfg["spawn"]
-    values = {"name": name, "label": name, "address": "x", "repo": "r",
+    values = {"name": name, "label": name, "title": name, "address": "x", "repo": "r",
               "dir": "/d", "prompt_file": prompt_file}
     if model:
         values["model"] = model
@@ -1562,7 +1562,7 @@ def test_resume_dry_run_writes_nothing(storage, cfg, prompt, repo, tmp_path):
 
 def _render_secret(secret_env, strip_env=None, name="fix-login"):
     sc = config.defaults()["spawn"]
-    values = {"name": name, "label": name, "address": "x", "repo": "r",
+    values = {"name": name, "label": name, "title": name, "address": "x", "repo": "r",
               "dir": "/d", "prompt_file": "/tmp/p.txt"}
     return spawn.render_command(
         sc["clients"]["claude"], values=values, prompt_file=Path("/tmp/p.txt"),
@@ -1674,3 +1674,141 @@ def test_agy_worktree_dry_run_writes_nothing(storage, cfg, prompt, repo, tmp_pat
     result, _ = _go(storage, cfg, prompt, client="agy", worktree="main", dry_run=True)
     assert not (tmp_path / "worktrees").exists()
     assert any("would create worktree" in n for n in result.notes)
+
+
+def test_session_address_in_a_plain_folder_uses_the_folder_name(storage, tmp_path):
+    folder = tmp_path / "repo-b"
+    folder.mkdir()
+    address = spawn.session_address(
+        "claude", folder, "t00000001-report-export", storage=storage
+    )
+    assert address == "repo-b/claude-t00000001-report-export"
+
+
+def test_session_address_follows_the_folders_own_wiring(storage, tmp_path):
+    folder = tmp_path / "repo-b"
+    folder.mkdir()
+    _wired_as(folder, "team-x/claude")
+    address = spawn.session_address(
+        "claude", folder, "t00000001-report-export", storage=storage
+    )
+    assert address == "team-x/claude-t00000001-report-export"
+
+
+def test_session_address_with_a_bad_label_is_a_spawn_error(storage, tmp_path):
+    folder = tmp_path / "repo-b"
+    folder.mkdir()
+    with pytest.raises(SpawnError):
+        spawn.session_address("claude", folder, "Bad Label/..", storage=storage)
+
+
+def test_session_address_registers_nobody(storage, tmp_path):
+    folder = tmp_path / "repo-b"
+    folder.mkdir()
+    spawn.session_address("claude", folder, "t00000001-report-export", storage=storage)
+    assert storage.list_agents() == []
+
+
+# ------------------------------ session title --------------------------------
+
+
+def _render_title(template_name, **values):
+    cfg = config.defaults()
+    sc = cfg["spawn"]
+    base = {"name": "fix-login", "label": "fix-login", "address": "x", "repo": "r",
+            "dir": "/d", "prompt_file": "/tmp/p.txt"}
+    return spawn.render_command(
+        sc["clients"][template_name], values={**base, **values}, prompt_file=Path("/tmp/p.txt"),
+        model=None, remote=True, strip_env=[], set_env={}, after_exit="true",
+        client=template_name,
+    )
+
+
+def test_title_placeholder_renders_the_dispatch_title():
+    line = _render_title("claude", title="asana-1200000000000001-report-export")
+    assert "-n asana-1200000000000001-report-export" in line
+    assert "--remote-control asana-1200000000000001-report-export" in line
+
+
+def test_default_request_title_is_the_label(storage, cfg, prompt, repo):
+    result, _ = _go(storage, cfg, prompt, name="Fix Login", dry_run=True)
+    assert "-n fix-login " in result.command
+    assert "--remote-control fix-login " in result.command
+
+
+def test_request_title_reaches_the_command_but_not_the_label(storage, cfg, prompt, repo):
+    result, _ = _go(storage, cfg, prompt, dry_run=True,
+                    title="asana-1200000000000001-fix-the-login-form")
+    assert "-n asana-1200000000000001-fix-the-login-form " in result.command
+    assert result.label == "fix-login" and result.name.endswith("claude-fix-login")
+
+
+def test_user_template_with_name_is_unchanged(storage, cfg, prompt, repo):
+    cfg["spawn"]["clients"]["claude"]["command"] = ["claude", "-n", "{name}"]
+    result, _ = _go(storage, cfg, prompt, dry_run=True,
+                    title="asana-1200000000000001-fix-the-login-form")
+    assert "-n fix-login " in result.command
+
+
+@pytest.mark.parametrize("title", ["-x", "Has Space", "a;b", "x-", "a" * 201, ""])
+def test_bad_request_title_is_refused(storage, cfg, prompt, repo, title):
+    err = _fail(storage, cfg, prompt, dry_run=True, title=title)
+    assert err.exit_code == EXIT_USAGE
+
+
+def test_resume_renders_the_title_placeholder(storage, cfg, prompt, tmp_path):
+    cfg["spawn"]["clients"]["claude"]["resume_prompt"] = ["claude", "-n", "{title}", "--resume", "{session_id}"]
+    work = tmp_path / "w"
+    work.mkdir()
+    request = spawn.ResumeRequest(
+        address="repo-a/claude-fix-login", client="claude", label="fix-login", work_dir=work,
+        repo_path=work, prompt_file=prompt, session_id="s1", title="asana-1-fix-login-form",
+        dry_run=True)
+    assert "-n asana-1-fix-login-form " in spawn.resume(request, storage=storage, cfg=cfg).command
+    plain = spawn.ResumeRequest(**{**request.__dict__, "title": None})
+    assert "-n fix-login " in spawn.resume(plain, storage=storage, cfg=cfg).command
+
+
+# ------------------------- stored session title ------------------------------
+
+
+def test_spawn_record_keeps_the_session_title(storage, cfg, prompt, repo):
+    result, _ = _go(storage, cfg, prompt, title="asana-1200000000000001-report-export")
+    assert storage.get_spawn(result.name).session_title == "asana-1200000000000001-report-export"
+
+
+def test_spawn_record_without_a_title_stores_none(storage, cfg, prompt, repo):
+    result, _ = _go(storage, cfg, prompt)
+    assert storage.get_spawn(result.name).session_title is None
+
+
+def test_resume_command_uses_the_stored_title_else_the_label():
+    template = config.defaults()["spawn"]["clients"]["claude"]
+    kwargs = dict(label="t0000101-fix", work_dir="/w", client="claude")
+    assert spawn.resume_command(template, title="asana-1-report-export", **kwargs) == (
+        "cd /w && claude --resume asana-1-report-export")
+    assert spawn.resume_command(template, **kwargs) == "cd /w && claude --resume t0000101-fix"
+    assert spawn.resume_command(
+        {"resume": ["claude", "--resume", "{label}"]}, title="asana-1-x", **kwargs
+    ) == "cd /w && claude --resume t0000101-fix"
+
+
+def test_find_resumable_matches_the_stored_title_or_the_label(cfg, tmp_path):
+    work_dir = tmp_path / "wt"
+    work_dir.mkdir()
+    folder = tmp_path / "projects" / spawn.path_key(work_dir)
+    folder.mkdir(parents=True)
+    (folder / "sess-1.jsonl").write_text(
+        json.dumps({"type": "custom-title", "customTitle": "asana-1-report-export"}) + "\n"
+    )
+    cfg["spawn"]["clients"]["claude"]["transcripts"] = str(
+        tmp_path / "projects" / "{work_dir_key}" / "*.jsonl"
+    )
+    kwargs = dict(cfg=cfg, clone=tmp_path, work_dir=work_dir)
+    assert spawn.find_resumable(
+        "claude", label="t0000101-fix", title="asana-1-report-export", **kwargs
+    ).session_id == "sess-1"
+    assert spawn.find_resumable("claude", label="t0000101-fix", **kwargs) is None
+    assert spawn.find_resumable(
+        "claude", label="asana-1-report-export", **kwargs
+    ).session_id == "sess-1"

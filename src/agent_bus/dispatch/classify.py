@@ -114,3 +114,21 @@ def build_label(task: Task, task_type: str, label_cfg: Mapping) -> str:
         type=task_type,
     )
     return identity.normalize_label(rendered)
+
+
+def build_title(
+    task: Task, task_type: str, label: str, title_cfg: Mapping, label_cfg: Mapping
+) -> str:
+    """Derive the session title shown by the client from the FULL task title;
+    only this normalised slug ever reaches a command line. Falls back to the
+    label when the task has no usable title text."""
+    full_slug = slug(task.title)
+    if not full_slug:
+        return label
+    gid = re.sub(r"[^a-z0-9]", "", task.task_id.lower())
+    length = int(label_cfg["gid_suffix_length"])
+    rendered = str(title_cfg["template"]).format(
+        source=slug(task.source), gid=gid, gid_suffix=gid[-length:],
+        slug=full_slug, type=task_type, label=label,
+    )
+    return identity.normalize_title(rendered, int(title_cfg["max_chars"])) or label

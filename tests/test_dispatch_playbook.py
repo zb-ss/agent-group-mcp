@@ -8,7 +8,7 @@ from agent_bus.dispatch import playbook
 from agent_bus.dispatch.playbook import PLACEHOLDERS, PlaybookError
 from agent_bus.dispatch.store import TaskRecord
 
-BUILTINS = ("refinement", "follow-up", "follow-up-resume", "implementation")
+BUILTINS = ("refinement", "follow-up", "follow-up-resume", "continue", "implementation")
 
 
 def values(**over):
@@ -105,7 +105,7 @@ def test_implementation_rules():
         assert phrase in text
 
 
-@pytest.mark.parametrize("name", ["refinement", "follow-up", "follow-up-resume"])
+@pytest.mark.parametrize("name", ["refinement", "follow-up", "follow-up-resume", "continue"])
 def test_mark_rule_in_other_templates(name):
     text = playbook.render(name, values(), templates_dir=None)
     assert MARK_RULE in text

@@ -635,6 +635,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             clone=Path(record.repo_path),
             work_dir=Path(record.work_dir),
             label=record.tmux_window,
+            title=record.session_title,
         )
         if found is None:
             sys.stderr.write(
@@ -645,6 +646,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             address=args.address,
             client=record.client,
             label=record.tmux_window,
+            title=record.session_title,
             work_dir=Path(record.work_dir),
             repo_path=Path(record.repo_path),
             prompt_file=Path(args.prompt_file),

@@ -306,3 +306,43 @@ def test_kill_window_argv_and_failure():
     assert fake.calls == [["tmux", "kill-window", "-t", "@4"]]
     with pytest.raises(tmux.TmuxError):
         tmux.kill_window("@4", tmux_bin="tmux", timeout=5, run=DetailTmux(rc=1, stderr="x"))
+
+
+def _line(fake, text="hello there; ok", client="opencode", target="@1"):
+    tmux.send_line(target, text, client=client, tmux_bin="tmux", timeout=5, run=fake)
+
+
+def test_send_line_types_the_text_literally_then_presses_enter():
+    fake = PasteTmux()
+    _line(fake)
+    verbs = [c[0] if c[0] == "pgrep" else c[1] for c in fake.calls]
+    assert verbs == [
+        "display-message", "pgrep", "send-keys", "display-message", "pgrep", "send-keys",
+    ]
+    assert fake.calls[2] == ["tmux", "send-keys", "-t", "@1", "-l", "--", "hello there; ok"]
+    assert fake.calls[-1] == ["tmux", "send-keys", "-t", "@1", "Enter"]
+
+
+def test_send_line_types_nothing_at_a_shell():
+    fake = PasteTmux(running=[])
+    with pytest.raises(tmux.TmuxError, match="shell"):
+        _line(fake)
+    assert not [c for c in fake.calls if c[0] == "tmux" and c[1] == "send-keys"]
+
+
+def test_send_line_sends_no_enter_when_the_client_exits_after_the_text():
+    fake = PasteTmux(checks=1)
+    with pytest.raises(tmux.TmuxError, match="shell"):
+        _line(fake)
+    keys = [c for c in fake.calls if c[0] == "tmux" and c[1] == "send-keys"]
+    assert len(keys) == 1 and "-l" in keys[0]
+
+
+@pytest.mark.parametrize("text", ["", "a\nb", "a\rb"])
+def test_send_line_refuses_multi_line_or_empty_text(text):
+    fake = PasteTmux()
+    with pytest.raises(tmux.TmuxError):
+        _line(fake, text=text)
+    assert fake.calls == []
+    with pytest.raises(tmux.TmuxError, match="no window id"):
+        _line(fake, target="")

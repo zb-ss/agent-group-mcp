@@ -428,7 +428,7 @@ def _transcript_title(path: Path) -> str | None:
                 continue
             try:
                 entry = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(entry, dict) and entry.get("type") == _TITLE_TYPE:
                 value = entry.get(_TITLE_KEY)
@@ -444,11 +444,16 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
-def find_session(paths: Iterable[Path], *, label: str) -> ResumableSession | None:
-    """The newest transcript among `paths` whose session is named `label`."""
+def find_session(
+    paths: Iterable[Path], *, label: str, title: str | None = None
+) -> ResumableSession | None:
+    """The newest transcript among `paths` whose session is named `title` (the
+    exact name the spawn gave it) or `label` (sessions named before titles
+    existed, or spawned without one)."""
+    names = {label} if title is None else {label, title}
     for path in sorted((Path(p) for p in paths), key=_mtime, reverse=True):
         try:
-            if _transcript_title(path) != label:
+            if _transcript_title(path) not in names:
                 continue
             size = path.stat().st_size
         except OSError:

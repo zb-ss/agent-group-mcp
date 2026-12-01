@@ -131,12 +131,13 @@ _SESSION_FINDERS: dict[str, Callable[..., ResumableSession | None]] = {
 
 
 def find_session(
-    client: str, paths: Iterable[Path], *, label: str
+    client: str, paths: Iterable[Path], *, label: str, title: str | None = None
 ) -> ResumableSession | None:
-    """The newest session of `client` named `label` among the transcript
-    files `paths`; None when none matches or the client has no finder."""
+    """The newest session of `client` named `title` or `label` among the
+    transcript files `paths`; None when none matches or the client has no
+    finder."""
     finder = _SESSION_FINDERS.get(client)
-    return finder(paths, label=label) if finder else None
+    return finder(paths, label=label, title=title) if finder else None
 
 
 def wirable_clients() -> tuple[str, ...]:

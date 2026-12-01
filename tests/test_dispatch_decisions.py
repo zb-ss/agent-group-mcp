@@ -195,3 +195,59 @@ def test_clone_is_refused_for_non_spawning_actions(store, cfg, action):
     tid = _candidate(store, repo="example-org/repo-a")
     with pytest.raises(DecisionError, match="--clone only apply to start and resume"):
         _decide(store, cfg, tid, action=action, clone=True)
+
+
+def test_candidates_report_existing_work(store, cfg):
+    shown = (
+        '[{"key": "aa", "kind": "claude_title", "session": true}, '
+        '{"key": "bb", "kind": "handoff_channel", "session": false}]'
+    )
+    first = _candidate(store, "1000000000000101", existing_work_shown=shown)
+    second = _candidate(store, "1000000000000102")
+    items = {i["task_id"]: i for i in decisions.candidates(store, [], cfg["dispatch"])}
+    assert items[first]["existing_work"] == 2 and items[first]["existing_sessions"] == ["aa"]
+    assert items[second]["existing_work"] == 0 and items[second]["existing_sessions"] == []
+
+
+_SHOWN = (
+    '[{"key": "aa11", "kind": "claude_title", "session": true}, '
+    '{"key": "bb22", "kind": "handoff_channel", "session": false}]'
+)
+
+
+def test_resume_may_name_a_shown_session(store, cfg):
+    tid = _candidate(store, repo="example-org/repo-a", existing_work_shown=_SHOWN)
+    record = _decide(store, cfg, tid, action="resume", session="aa11")
+    assert (record.decision, record.decision_session) == ("resume", "aa11")
+    assert store.list_events(event="decide")[0]["detail"]["session"] == "aa11"
+
+
+@pytest.mark.parametrize("ref", ["bb22", "zz99"])
+def test_session_must_be_a_shown_session(store, cfg, ref):
+    tid = _candidate(store, repo="example-org/repo-a", existing_work_shown=_SHOWN)
+    with pytest.raises(DecisionError, match="existing session") as err:
+        _decide(store, cfg, tid, action="resume", session=ref)
+    assert ref not in str(err.value)
+    assert store.get("asana", tid).decision is None
+
+
+def test_session_needs_stored_matches(store, cfg):
+    tid = _candidate(store, repo="example-org/repo-a")
+    with pytest.raises(DecisionError, match="existing session") as err:
+        _decide(store, cfg, tid, action="resume", session="aa11")
+    assert "aa11" not in str(err.value)
+
+
+@pytest.mark.parametrize("action", ["start", "skip", "ask"])
+def test_session_only_applies_to_resume(store, cfg, action):
+    tid = _candidate(store, repo="example-org/repo-a", existing_work_shown=_SHOWN)
+    with pytest.raises(DecisionError, match="--session only applies to resume"):
+        _decide(store, cfg, tid, action=action, session="aa11")
+
+
+def test_a_later_decision_clears_the_named_session(store, cfg):
+    tid = _candidate(store, repo="example-org/repo-a", existing_work_shown=_SHOWN)
+    _decide(store, cfg, tid, action="resume", session="aa11")
+    store.update("asana", tid, decision=None, decision_session=None, candidate_at=NOW)
+    store.update("asana", tid, decision_session="aa11")
+    assert _decide(store, cfg, tid, action="skip").decision_session is None

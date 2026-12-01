@@ -44,7 +44,7 @@ source of truth.
 ### Migrations
 
 The schema is versioned with `PRAGMA user_version`, which holds
-`epoch × 1000 + step`. The epoch is 1, and 0.8.0 writes 1008. The database
+`epoch × 1000 + step`. The epoch is 1, and the current version writes 1009. The database
 is migrated forward automatically the first time any `agent-bus` process
 opens it; processes starting at the same moment serialize on the write lock
 and the steps run once. The first migration of an existing database saves a
@@ -60,6 +60,8 @@ The steps:
 6. session links
 7. message authority, spawn roles and authority tokens
 8. authority session address
+9. spawn session title (the title a spawned session was given, so it can be
+   found again when it is resumed)
 
 Migrations only ever **add** nullable columns, tables and indexes, so an
 older `agent-bus` still works against a newer database — which matters
@@ -68,7 +70,7 @@ version cannot do is expand a repo name into its agents; it writes one row
 to the bare name, and the first agent of that repo to read picks it up.
 A database of an earlier step upgrades with all rows intact.
 
-The dispatch database (`dispatch.db`) has its own steps, numbered 1 to 7
+The dispatch database (`dispatch.db`) has its own steps, numbered 1 to 8
 with no epoch, and it is not copied before a migration:
 
 1. tasks table
@@ -84,6 +86,10 @@ with no epoch, and it is not copied before a migration:
    `incident_spawn_attempts` table)
 7. message item subject and sender (nullable `title` and `author` columns on
    `message_items`)
+8. existing work and session titles (nullable task columns for the existing
+   work shown to the dispatcher or alerted, the session a decision named, the
+   owner's session dispatch continued, and the latest title and the list of every
+   title dispatch gave its own sessions for the task)
 
 Reads of a dispatch database at an older step return nothing and never
 migrate it.
