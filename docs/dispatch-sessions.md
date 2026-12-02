@@ -77,6 +77,17 @@ that one instead of starting a second:
   when the session cannot be reopened, no fresh session is started (dispatch's
   own sessions fall back to a new one). The task waits, a dispatcher is asked,
   or you get an `existing work found` alert.
+- An ended session is not reopened while a running session of the same
+  client works in the same folder (the same repository root; a git worktree
+  is a folder of its own). Claude Code can change conversation inside a
+  running process, and until the bus has recorded the new id the running
+  session may hold the conversation that looks ended. The task then waits, a
+  dispatcher is asked, or you get an `existing work found` alert; close the
+  running session or continue the work yourself to go on. A session dispatch
+  itself started or reopened in that folder counts as a running session too,
+  so it blocks reopening until it ends. This folder rule applies to ended
+  sessions of yours; dispatch's own follow-ups to its own sessions are
+  decided by their bus rows, not by this rule.
 - The reopened session joins the bus under the dispatch label and you get the
   usual session alerts for it. Its folder is never removed by worktree
   cleanup.

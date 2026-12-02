@@ -247,8 +247,10 @@ instead of starting a duplicate:
   the `continue` prompt.
 
 A session is not reopened when the bus cannot say it has ended (the
-live-session lookup fails, or a running session of that client has no session
-id on the bus), while its transcript was written in the last
+live-session lookup fails, a running session of that client has no session
+id on the bus, or a running session of that client works in the same folder
+(the same repository root; its recorded id can be out of date, so it may hold
+that conversation)), while its transcript was written in the last
 `duplicates.resume_quiet_minutes` (the run waits and tries again), when its
 folder is gone, when its transcript is over `resume_max_transcript_mb`, when
 its client has no `resume_prompt` (Codex, agy and opencode: only live

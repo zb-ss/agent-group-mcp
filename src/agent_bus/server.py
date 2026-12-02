@@ -33,7 +33,11 @@ MAX_TOPIC_LEN = audit.PREVIEW_LIMIT
 @dataclass
 class Me:
     """Who this server speaks for. The name follows renames and resumes;
-    the thread key is fixed once learned from the first Codex tool call."""
+    the thread key is fixed once learned from the first Codex tool call.
+
+    For Claude Code `session_key` is the id the server started with. The
+    registry row may since have followed the client to another conversation
+    (`SessionRegistry.rekey`); nothing writes this value back."""
 
     name: str
     repo_path: str

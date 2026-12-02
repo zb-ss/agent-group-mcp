@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from agent_bus import audit, procs, wake
+from agent_bus import audit, procs, wake, watch
 from agent_bus.clients.base import WAKE_EXIT_CODE
 from agent_bus.procs import Proc
 from agent_bus.routes import DRIVER_WATCH, WakeRoutes
@@ -277,6 +277,42 @@ def _watch_as(storage, monkeypatch, client_proc, fake, *, key: str, max_seconds=
     monkeypatch.setattr("agent_bus.watch.os.kill", lambda pid, sig: None)
     payload = json.dumps({"session_id": key, "hook_event_name": "SessionStart"})
     return _watch(storage, fake, payload=payload, client="claude", max_seconds=max_seconds)
+
+
+KEY_A = "00000001-0000-4000-8000-000000000001"
+KEY_B = "00000002-0000-4000-8000-000000000002"
+
+
+def _live_keys(storage):
+    from agent_bus.sessions import SessionRegistry
+
+    return {r.name: r.session_key for r in SessionRegistry(storage).live(SHARED)}
+
+
+def test_the_session_start_watch_records_a_switch(storage, fake_procs, monkeypatch):
+    first, client = _session(storage, fake_procs, key=KEY_A)
+    _watch_as(storage, monkeypatch, client, FakeTime(), key=KEY_B, max_seconds=10)
+    assert _live_keys(storage) == {first: KEY_B}
+
+
+def test_a_watch_begun_before_a_switch_does_not_move_the_id_back(
+    storage, fake_procs, monkeypatch
+):
+    from agent_bus.sessions import SessionRegistry
+
+    first, client = _session(storage, fake_procs, key=KEY_A)
+
+    def switch(call):
+        if call == 1:
+            SessionRegistry(storage).rekey(SHARED, KEY_B, ancestry=[client])
+
+    fake = FakeTime(on_sleep=switch)
+    _watch_as(
+        storage, monkeypatch, client, fake, key=KEY_A,
+        max_seconds=watch.RECHECK_SECONDS * 3,
+    )
+    assert fake.now > watch.RECHECK_SECONDS
+    assert _live_keys(storage) == {first: KEY_B}
 
 
 def test_a_session_is_woken_for_its_own_mail_only(storage, fake_procs, monkeypatch):

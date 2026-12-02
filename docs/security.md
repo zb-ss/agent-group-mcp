@@ -39,6 +39,12 @@ only for the features you use:
   bodies. Treat both as message content and back them up and protect them
   accordingly. They are created with your umask, so other local users may be
   able to read them; on a shared machine run `chmod 700 ~/.claude-agent-bus`.
+- A hook can move only the session of its own client process to the session
+  id it reports. It cannot change another session's row, and it cannot take
+  an id that any other running session on the bus holds, whatever that
+  session's client address. An id that is not UUID-like is refused. A
+  session that has ended does not hold its id. The change is written to the
+  audit log as `session rekey` without the id.
 - Owner-only whatever the umask: `dispatch.db` (task titles, draft reply
   text, and the subject and sender of each recorded message), playbook prompt files, the scanner's folder and prompts, the push
   credentials of agy sessions, the dispatcher's token file, quota snapshots,

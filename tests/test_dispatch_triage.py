@@ -102,6 +102,12 @@ def test_existing_work_sits_between_the_markers():
     assert "no session" in found[1] and "handoff_channel" in found[1]
 
 
+def test_possibly_running_state_is_shown():
+    match = _match("a")
+    found = _work_lines(_with_work([match], {match.key: "possibly running"}))
+    assert found[0].startswith(f"existing_work: {match.key} | claude_title | possibly running session | ")
+
+
 def test_live_state_and_sessions_first_even_when_cut():
     plain, sess = _match("a", "handoff_channel"), _match("b")
     lines = _with_work([plain, sess], {sess.key: "live"}, max_listed=1)

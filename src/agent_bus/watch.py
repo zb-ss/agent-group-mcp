@@ -136,7 +136,9 @@ def _start(
         return None
     chain = procs.ancestry()
     owner = procs.client_of(chain)
-    name = hooks.session_of(store, base, payload, dialect, ancestry=chain)
+    name = hooks.session_of(
+        store, base, payload, dialect, ancestry=chain, follow_switch=True
+    )
     if _wake_json_decides(name):
         return None
     key = (
@@ -219,6 +221,8 @@ def _follow_address(watch: _Watch) -> bool:
     one since the watch began, or the session may have been renamed.
     False when wake.json has an entry for the new address, which then
     decides instead."""
+    # No follow_switch: the payload is the one the watch began with, so it
+    # must not move the session's id back after a later switch.
     current = hooks.session_of(
         watch.store, watch.base, watch.payload, watch.dialect, ancestry=watch.chain
     )
