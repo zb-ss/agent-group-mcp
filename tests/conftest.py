@@ -60,6 +60,17 @@ def _never_the_real_bus(
 
 
 @pytest.fixture(autouse=True)
+def _never_the_real_session_files(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dispatch's existing-work search reads the handoff store and Claude
+    Code's session files; no test may reach the developer's real ones."""
+    root = tmp_path_factory.mktemp("existing-work")
+    monkeypatch.setenv("AGENT_HANDOFF_DIR", str(root / "handoffs"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude"))
+
+
+@pytest.fixture(autouse=True)
 def _claude_code_can_wake(monkeypatch: pytest.MonkeyPatch) -> None:
     """`init` asks this machine's Claude Code for its version before it
     writes the wake hooks. Tests must not depend on what is installed, so

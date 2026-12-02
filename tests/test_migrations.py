@@ -225,8 +225,8 @@ def _tables(db: Path) -> set[str]:
         }
 
 
-def test_target_version_is_step_seven():
-    assert migrations.target_version() == 1008
+def test_target_version_is_step_nine():
+    assert migrations.target_version() == 1009
 
 
 def test_fresh_db_has_step_five_objects(bus_paths, storage):
@@ -378,7 +378,7 @@ def test_step_six_db_upgrades_to_authority_columns(bus_paths):
     storage = Storage()
     storage.init_schema()
 
-    assert _user_version(db) == 1008
+    assert _user_version(db) == 1009
     assert "authority" in _columns(db, "messages")
     assert "role" in _columns(db, "spawns")
     assert "authorities" in _tables(db)
@@ -411,3 +411,37 @@ def test_pre_step_seven_statements_still_work(bus_paths, storage):
     msgs = storage.read_inbox(agent="example-org/claude-b", mark_read=False)
     assert [(m.body, m.authority) for m in msgs] == [("yo", None)]
     assert storage.get_spawn("example-org/claude-b").role is None
+
+
+def test_step_eight_db_gains_the_spawn_session_title(bus_paths):
+    """Step 9 is additive: the old record reads NULL, a backup is kept, and a
+    statement from a build without the column keeps working."""
+    from agent_bus.storage import Storage
+
+    db = bus_paths["db"]
+    Storage().init_schema()
+    with sqlite3.connect(db) as conn:
+        conn.execute("ALTER TABLE spawns DROP COLUMN session_title")
+        conn.execute(
+            "INSERT INTO spawns (name, client, repo_id, repo_path, work_dir, "
+            "model, prompt_file, tmux_session, tmux_window, remote, spawned_at) "
+            "VALUES ('example-org/claude-c', 'claude', NULL, '/code/c', "
+            "'/code/c', NULL, '/p', 's', 'w', 1, '2030-01-01T00:00:00Z')"
+        )
+        conn.execute("PRAGMA user_version = 1008")
+    assert "session_title" not in _columns(db, "spawns")
+
+    storage = Storage()
+    storage.init_schema()
+
+    assert _user_version(db) == 1009
+    assert "session_title" in _columns(db, "spawns")
+    assert storage.get_spawn("example-org/claude-c").session_title is None
+    assert [b.name for b in _backups(db)] == [db.name + ".pre-migrate-1008"]
+    with sqlite3.connect(db) as conn:  # an older build names its columns
+        conn.execute(
+            "INSERT INTO spawns (name, client, repo_id, repo_path, work_dir, "
+            "model, prompt_file, tmux_session, tmux_window, remote, spawned_at, role) "
+            "VALUES ('example-org/claude-d', 'claude', NULL, '/code/d', "
+            "'/code/d', NULL, '/p', 's', 'w', 1, '2030-01-01T00:00:00Z', NULL)"
+        )

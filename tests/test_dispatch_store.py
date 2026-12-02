@@ -670,3 +670,69 @@ def test_message_items_hold_subject_and_sender_but_no_body(bus_db):
         "source", "item_id", "container", "rule", "action", "result", "url", "seen_at", "alert",
         "title", "author",
     }
+
+
+_M4_FIELDS = (
+    "session_title", "session_titles", "existing_work_shown", "existing_work_alerted", "decision_session",
+    "continued_session",
+)
+
+
+def _step_seven_db(store: DispatchStore) -> None:
+    """A database a step-7 build created: tasks has no existing-work columns."""
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(store.path)
+    for migration in MIGRATIONS[:7]:
+        migration.apply(conn)
+    conn.execute("PRAGMA user_version = 7")
+    conn.execute(
+        "INSERT INTO tasks (source, task_id, title, url, first_seen_at) "
+        "VALUES ('asana', '1200000000000001', 'T', 'https://example.com/t', ?)",
+        (NOW,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_step_seven_database_migrates_to_eight_keeping_the_row(bus_db):
+    store = DispatchStore()
+    _step_seven_db(store)
+    store.init_schema()
+    assert _version(store.path) == 8 == MIGRATIONS[-1].step
+    record = store.get("asana", "1200000000000001")
+    assert record is not None and record.title == "T"
+    assert all(getattr(record, name) is None for name in _M4_FIELDS)
+
+
+def test_step_seven_database_reads_without_migrating(bus_db):
+    store = DispatchStore()
+    _step_seven_db(store)
+    record = store.get("asana", "1200000000000001")
+    assert record is not None
+    assert all(getattr(record, name) is None for name in _M4_FIELDS)
+    assert [r.task_id for r in store.list_tasks()] == ["1200000000000001"]
+    assert _version(store.path) == 7
+
+
+def test_existing_work_fields_round_trip_and_triage_clear_keeps_two(bus_db):
+    from agent_bus.dispatch.store import TRIAGE_FIELDS
+
+    store = DispatchStore()
+    store.observe(_task(), project_id=None, now=NOW)
+    values = {
+        "existing_work_shown": '[{"key": "ab", "kind": "claude_title", "session": true}]',
+        "existing_work_alerted": '["cd"]',
+        "decision_session": "0123456789abcdef",
+        "continued_session": '{"mode": "resume"}',
+        "session_title": "asana-1000000000000001-fix-the-login-form",
+    }
+    store.update("asana", "1000000000000001", **values)
+    record = store.get("asana", "1000000000000001")
+    assert {name: getattr(record, name) for name in values} == values
+
+    store.update("asana", "1000000000000001", **dict.fromkeys(TRIAGE_FIELDS))
+    record = store.get("asana", "1000000000000001")
+    assert record.existing_work_shown is None and record.decision_session is None
+    assert record.existing_work_alerted == values["existing_work_alerted"]
+    assert record.continued_session == values["continued_session"]
+    assert record.session_title == values["session_title"]  # not a triage field

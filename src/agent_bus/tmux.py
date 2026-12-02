@@ -218,6 +218,39 @@ def _require_client_running(
         raise TmuxError(f"window {target} is at a shell, not the client {name}")
 
 
+def send_line(
+    target: str,
+    text: str,
+    *,
+    client: str,
+    tmux_bin: str,
+    timeout: float,
+    run: Runner = run_command,
+    env: Mapping[str, str] | None = None,
+    process_name: str | None = None,
+) -> None:
+    """Type `text` literally into the window `target`, then press Enter. For
+    fixed, trusted text only (one line). Refuses a window that has fallen back
+    to a shell, and checks again right before Enter."""
+    if not target:
+        raise TmuxError("no window id to type into")
+    if not text or "\n" in text or "\r" in text:
+        raise TmuxError("the text to type must be a single non-empty line")
+    check = lambda: _require_client_running(  # noqa: E731
+        target, client, tmux_bin=tmux_bin, timeout=timeout, run=run, env=env,
+        process_name=process_name)
+    steps = (
+        [tmux_bin, "send-keys", "-t", target, "-l", "--", text],
+        [tmux_bin, "send-keys", "-t", target, "Enter"],
+    )
+    for argv in steps:
+        check()
+        done = _run(argv, timeout=timeout, run=run, env=env)
+        if done.returncode != 0:
+            detail = (done.stderr or "").strip() or f"exit {done.returncode}"
+            raise TmuxError(f"tmux send-keys failed: {detail}")
+
+
 def paste_file(
     target: str,
     file: Path,

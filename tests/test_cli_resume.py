@@ -106,3 +106,40 @@ def test_spawn_error_maps_to_its_exit_code(seen, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "no tmux" in captured.err
     assert "install tmux" in captured.out
+
+
+def test_a_dispatch_session_is_found_and_resumed_by_its_stored_title(storage, monkeypatch):
+    storage.record_spawn(_record(
+        name="grp/claude-t1-report", tmux_window="t1-report",
+        session_title="asana-1200000000000001-report-export"))
+    calls: dict = {}
+    monkeypatch.setattr(
+        spawn, "find_resumable",
+        lambda client, **kw: calls.update(find=kw) or ResumableSession("sid-9", Path("/t.jsonl"), 1),
+    )
+    monkeypatch.setattr(spawn, "resume", lambda request, **kw: calls.update(request=request) or _result())
+    assert cli.main(["resume", "grp/claude-t1-report", "--prompt-file", "/tmp/n.md"]) == 0
+    assert calls["find"]["label"] == "t1-report"
+    assert calls["find"]["title"] == "asana-1200000000000001-report-export"
+    assert calls["request"].title == "asana-1200000000000001-report-export"
+    assert calls["request"].label == "t1-report"
+
+
+def test_resume_finds_a_real_transcript_named_by_the_stored_title(storage, tmp_path, monkeypatch):
+    work = tmp_path / "wt"
+    work.mkdir()
+    folder = tmp_path / "projects" / spawn.path_key(work)
+    folder.mkdir(parents=True)
+    title = "asana-1200000000000001-report-export"
+    (folder / "sid-7.jsonl").write_text(
+        json.dumps({"type": "custom-title", "customTitle": title}) + "\n")
+    monkeypatch.setenv("AGENT_BUS_CONFIG", str(tmp_path / "config.json"))
+    (tmp_path / "config.json").write_text(json.dumps({"spawn": {"clients": {"claude": {
+        "transcripts": str(tmp_path / "projects" / "{work_dir_key}" / "*.jsonl")}}}}))
+    storage.record_spawn(_record(
+        name="grp/claude-t1-report", tmux_window="t1-report", work_dir=str(work),
+        repo_path=str(work), session_title=title))
+    seen: dict = {}
+    monkeypatch.setattr(spawn, "resume", lambda request, **kw: seen.update(r=request) or _result())
+    assert cli.main(["resume", "grp/claude-t1-report", "--prompt-file", "/tmp/n.md"]) == 0
+    assert seen["r"].session_id == "sid-7"

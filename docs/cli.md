@@ -108,6 +108,13 @@ record|show` feeds and shows quota-aware routing. The always-on dispatcher sessi
 `dispatcher start|stop|status`, and `agent-bus resume` reopens an ended
 spawned session.
 
+`agent-bus dispatch decide TASK_ID --action resume --session REF` (dispatcher
+only) continues the existing session a candidate listed under that reference:
+a live session gets the task as a bus message, an ended Claude Code session
+is reopened in its own folder. `agent-bus dispatch status` prints a
+`continued:` line under a task whose existing session dispatch continued
+(`continued` in `--json`). See [Dispatching tasks](dispatch.md#existing-work).
+
 By default `tail -f` renders one-line summaries instead of raw JSON, so
 it stays readable while still being scriptable via `--json`.
 

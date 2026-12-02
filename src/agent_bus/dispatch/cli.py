@@ -111,6 +111,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 continue
             reason = f" ({entry['reason']})" if entry.get("reason") else ""
             _out(f"window: {entry['result']} {entry['session']}:{entry['window']}{reason}")
+        for entry in report.nudges:
+            reason = f" ({entry['reason']})" if entry.get("reason") else ""
+            _out(f"nudge: {entry['result']} {entry['session']}{reason}")
     for error in report.errors:
         _err(error)
     return report.exit_code
@@ -119,6 +122,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     from .. import config, status
     from ..storage import Storage
+    from . import duplicates
     from .model import UNTRUSTED_TITLE, clean_text, is_untrusted
     from .runner import find_row
     from .store import DispatchStore
@@ -155,11 +159,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         out = []
         for r in records:
             name, state, resume = session(r)
+            info = duplicates.continued(r.continued_session)
+            if info and info.get("session_id"):
+                resume = None
             shown = r.to_dict()
             if hidden(r):
                 shown["title"] = UNTRUSTED_TITLE
             out.append({**shown, "current_session": name, "session_state": state,
-                        "resume": resume})
+                        "resume": resume, "continued": info})
         _out(json.dumps(out, indent=2))
         return 0
     if not records:
@@ -168,6 +175,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     max_chars = cfg["dispatch"]["title_max_chars"]
     for r in records:
         name, state, resume = session(r)
+        info = duplicates.continued(r.continued_session)
+        if info and info.get("session_id"):
+            resume = None
         _out(
             "  ".join(
                 [
@@ -183,6 +193,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         if resume:
             _out(f"    resume: {resume}")
+        if info:
+            _out(
+                f"    continued: {info.get('name') or '-'} ({info.get('mode') or '-'}, "
+                f"session {info.get('session_id') or '-'}) in {info.get('work_dir') or '-'}"
+            )
         if r.worktree_removed_at:
             _out(f"    worktree removed: {r.worktree_removed_at}")
         if r.held_at and not r.approved_at:
@@ -281,7 +296,8 @@ def cmd_decide(args: argparse.Namespace) -> int:
         decisions.decide(
             DispatchStore(), cfg, args.task_id, rows=rows, action=args.action, source=args.source,
             reason=args.reason, repo=args.repo, client=args.client, model=args.model,
-            clone=args.clone, now=_now(), actor=decisions.ACTOR_DISPATCHER,
+            clone=args.clone, session=args.session, now=_now(),
+            actor=decisions.ACTOR_DISPATCHER,
         )
     except (decisions.DecisionError, config.ConfigError) as e:
         _err(str(e))
@@ -810,6 +826,12 @@ def register(sub) -> None:
     s.add_argument(
         "--clone", action="store_true",
         help="Clone the repository when no local clone exists (start and resume only).",
+    )
+    s.add_argument(
+        "--session", metavar="REF",
+        help="With --action resume: continue the existing session with this reference "
+        "(the first field of its existing_work line in the candidate; also under "
+        "existing_sessions in `dispatch candidates --json`).",
     )
     s.set_defaults(func=cmd_decide)
 

@@ -258,3 +258,9 @@ def test_the_packaged_opencode_idle_pattern_needs_a_blank_input_box(pane, idle):
 def test_every_packaged_client_has_an_idle_prompt():
     clients = config.defaults()["spawn"]["clients"]
     assert all(clients[c]["idle_prompt"] for c in ("claude", "codex", "agy", "opencode"))
+
+
+def test_window_reason_can_allow_an_attached_window():
+    found = [windows.tmux.WindowInfo(id="@1", panes=1, active=True, session_attached=True)]
+    assert windows.window_reason(found) == "the window is shown in an attached session"
+    assert windows.window_reason(found, allow_attached=True) is None

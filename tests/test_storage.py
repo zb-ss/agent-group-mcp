@@ -458,3 +458,18 @@ def test_restore_agent_state_puts_back_state_and_timestamps(storage):
     storage.restore_agent_state("repo-a/claude", None, None, "2020-01-02T00:00:00Z")
     row = storage.get_agent("repo-a/claude")
     assert (row.state, row.state_at) == (None, None)
+
+
+def test_oldest_unread_sent_at_counts_only_unread_mail_from_that_sender(storage):
+    for name in ("dispatch", "alpha", "beta"):
+        storage.upsert_agent(name, f"/repo/{name}")
+    assert storage.oldest_unread_sent_at(to="beta", from_agent="dispatch") is None
+    storage.send_message(from_agent="alpha", to="beta", body="other")
+    first = storage.send_message(from_agent="dispatch", to="beta", body="one")
+    storage.send_message(from_agent="dispatch", to="beta", body="two")
+    stamps = {m.sent_at for m in storage.read_inbox(agent="beta", mark_read=False)
+              if m.from_agent == "dispatch"}
+    oldest = storage.oldest_unread_sent_at(to="beta", from_agent="dispatch")
+    assert oldest == min(stamps) and first["message_id"]
+    storage.read_inbox(agent="beta")
+    assert storage.oldest_unread_sent_at(to="beta", from_agent="dispatch") is None

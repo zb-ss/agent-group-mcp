@@ -6,14 +6,21 @@ from __future__ import annotations
 
 import dataclasses
 import fcntl
+import json
+import os
+import re
+import shutil
+import sqlite3
 import subprocess
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from agent_bus import config, repo_identity, spawn, status
+from agent_bus import config, repo_identity, spawn, status, tmux
 from agent_bus.dispatch import runner, settings
+from agent_bus.dispatch.store import EVENT_NUDGE
 from agent_bus.dispatch.messages import Batch, Message
 from agent_bus.dispatch.model import Membership, Task, format_now
 from agent_bus.dispatch.source import SourceError
@@ -101,8 +108,9 @@ class FakeFind:
     def __init__(self, size=1024 * 1024):
         self.size, self.calls = size, []
 
-    def __call__(self, client, *, cfg, clone, work_dir, label):
+    def __call__(self, client, *, cfg, clone, work_dir, label, title=None):
         self.calls.append((client, clone, work_dir, label))
+        self.titles = [*getattr(self, "titles", []), title]
         if self.size is None:
             return None
         return ResumableSession("sess-1", Path("/t.jsonl"), self.size)
@@ -176,6 +184,16 @@ def _no_local_repo(monkeypatch):
         raise LookupError(name)
 
     monkeypatch.setattr(repo_identity, "resolve", resolve)
+
+
+_REAL_IS_WIRED = runner._is_wired
+
+
+@pytest.fixture(autouse=True)
+def _folders_are_wired(monkeypatch):
+    """The folders the tests reopen sessions in carry no wiring files; the
+    unwired case has its own test."""
+    monkeypatch.setattr(runner, "_is_wired", lambda client, root: True)
 
 
 @pytest.fixture
@@ -2121,3 +2139,1042 @@ def test_messaged_session_that_answered_done_then_exited_alerts_done(h):
                                   state_at="2099-01-01T00:00:00.000000Z")]
     h.go()
     assert h.notifier.states == ["done"]
+
+
+# ---------------------- existing work: continue, ask, alert -------------------
+
+SESSION_1 = "00000000-0000-4000-8000-000000000001"
+SESSION_2 = "00000000-0000-4000-8000-000000000002"
+TITLE = f"asana-{GID_A}-report-export"
+
+
+def _touch(path, minutes_ago):
+    stamp = (NOW - timedelta(minutes=minutes_ago)).timestamp()
+    os.utime(path, (stamp, stamp))
+
+
+def _handoff_channel(name=TITLE, project="repo-a-0123456789ab", minutes_ago=60):
+    channel = Path(os.environ["AGENT_HANDOFF_DIR"]) / project / "channels" / name
+    channel.mkdir(parents=True, exist_ok=True)
+    current = channel / "current.md"
+    current.write_text("notes", encoding="utf-8")
+    _touch(current, minutes_ago)
+    _touch(channel, minutes_ago)
+    return channel
+
+
+def _claude_session(tmp_path, session_id=SESSION_1, title=TITLE, folder="repo-b",
+                    minutes_ago=60, name=None):
+    work = tmp_path / folder
+    work.mkdir(parents=True, exist_ok=True)
+    real = str(work.resolve())
+    root = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", real)
+    root.mkdir(parents=True, exist_ok=True)
+    transcript = root / f"{name or session_id}.jsonl"
+    lines = [
+        json.dumps({"parentUuid": None, "cwd": real, "sessionId": session_id, "type": "user",
+                    "message": {"role": "user", "content": "hello"}}),
+        json.dumps({"type": "custom-title", "customTitle": title, "sessionId": session_id}),
+    ]
+    transcript.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _touch(transcript, minutes_ago)
+    return work, transcript
+
+
+def _live(name, key, client_address="repo-b/claude", pid=None):
+    """A live bus session; `pid` gives it a server process, the identity that
+    survives a rename."""
+    server = types.SimpleNamespace(pid=pid, started="2030-01-07T08:00:00Z") if pid else None
+    return types.SimpleNamespace(
+        name=name, session_key=key, client_address=client_address, server=server)
+
+
+def _bus_row(name, live=True):
+    return _row(name, "working", live=live, spawned=False)
+
+
+def _existing_events(h):
+    return [e["detail"] for e in _events(h, "existing_work")]
+
+
+def _alerts(h):
+    return [n for n in h.notifier.sent if n.state == "existing work found"]
+
+
+def _nothing_started(h):
+    assert h.spawn.requests == [] and h.resume.requests == []
+
+
+def test_live_bus_session_gets_the_task_and_nothing_starts(h):
+    name = f"repo-b/claude-{TITLE}"
+    h.rows = [_bus_row(name)]
+    report = h.go(live_sessions=lambda: [])
+    assert [(d.action, d.result) for d in report.decisions] == [("message", "messaged")]
+    _nothing_started(h)
+    (sender, to, body), = h.send.calls
+    assert (sender, to) == (h.cfg["dispatch"]["bus_sender"], name)
+    assert GID_A in body and "--- end untrusted data ---" in body
+    record = _record(h)
+    assert record.session_name == name and record.handled_at is not None
+    info = json.loads(record.continued_session)
+    assert info["mode"] == "message" and info["name"] == name
+    assert [e["result"] for e in _existing_events(h)] == ["continued"]
+    assert _alerts(h) == []
+
+
+def _ended(h, tmp_path, **kwargs):
+    work, transcript = _claude_session(tmp_path, **kwargs)
+    return work, transcript
+
+
+def _assert_resumed_in_own_folder(h, work, transcript):
+    request, = h.resume.requests
+    label = _record(h).label
+    assert request.session_id == transcript.stem
+    assert request.work_dir == request.repo_path == work.resolve()
+    assert "repo-a" not in str(request.work_dir)
+    assert request.client == "claude" and request.label == label
+    assert request.address == f"repo-b/claude-{label}"
+    prompt = h.resume.prompts[0]
+    assert GID_A in prompt and "do not reply to it on the bus" in prompt
+    assert TITLE not in repr(request)
+    record = _record(h)
+    assert record.session_name == request.address
+    # dispatch's own worktree fields are not overwritten with the owner's folder
+    assert record.work_dir is None and record.clone_path is None
+    info = json.loads(record.continued_session)
+    assert info["work_dir"] == str(work.resolve())
+    assert info["mode"] == "resume" and info["session_id"] == transcript.stem
+    assert TITLE not in record.continued_session
+
+
+def test_ended_claude_session_is_resumed_in_its_own_folder(h, tmp_path):
+    work, transcript = _ended(h, tmp_path / "w")
+    report = h.go(live_sessions=lambda: [])
+    assert [(d.action, d.result) for d in report.decisions] == [("resume", "resumed")]
+    assert h.spawn.requests == [] and h.send.calls == []
+    _assert_resumed_in_own_folder(h, work, transcript)
+    assert [e["result"] for e in _existing_events(h)] == ["continued"]
+    assert _alerts(h) == []
+
+
+def test_resume_without_a_reachable_dispatcher_triage_off(h, tmp_path):
+    _with_dispatcher(h)
+    h.cfg["dispatch"]["triage"]["enabled"] = False
+    work, transcript = _ended(h, tmp_path / "w")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    assert h.send.calls == []
+    _assert_resumed_in_own_folder(h, work, transcript)
+
+
+def test_resume_when_the_candidate_cannot_be_sent(h, tmp_path):
+    _with_dispatcher(h)
+    h.send.error = UnknownRecipientError("x", members=[], close=[])
+    work, transcript = _ended(h, tmp_path / "w")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    _assert_resumed_in_own_folder(h, work, transcript)
+
+
+def test_title_held_by_a_live_bus_session_is_messaged_not_resumed(h, tmp_path):
+    _ended(h, tmp_path / "w")
+    h.rows = [_bus_row("repo-b/claude-3")]
+    report = h.go(live_sessions=lambda: [_live("repo-b/claude-3", SESSION_1)])
+    assert [d.result for d in report.decisions] == ["messaged"]
+    assert h.send.calls[0][1] == "repo-b/claude-3"
+    _nothing_started(h)
+
+
+def test_running_session_without_a_key_blocks_the_resume(h, tmp_path):
+    _ended(h, tmp_path / "w")
+    live = lambda: [_live("repo-b/claude-2", None)]  # noqa: E731
+    report = h.go(live_sessions=live)
+    decision, = report.decisions
+    assert decision.result == "skipped"
+    assert decision.reason.startswith("existing work found (claude_title)")
+    assert "may still be running" in decision.reason
+    _nothing_started(h)
+    assert len(_alerts(h)) == 1
+    h.go(live_sessions=live)
+    assert len(_alerts(h)) == 1
+
+
+def test_unreadable_live_sessions_block_the_resume(h, tmp_path):
+    _ended(h, tmp_path / "w")
+
+    def broken():
+        raise sqlite3.OperationalError("locked")
+
+    report = h.go(live_sessions=broken)
+    assert "existing-work search: live sessions unreadable (OperationalError)" in report.errors
+    _nothing_started(h)
+    assert len(_alerts(h)) == 1
+
+
+def test_recently_active_transcript_waits_then_resumes(h, tmp_path):
+    work, transcript = _ended(h, tmp_path / "w", minutes_ago=2)
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "skipped" and "waiting" in decision.reason
+    _nothing_started(h)
+    assert _alerts(h) == [] and _record(h).handled_at is None
+    _touch(transcript, 60)
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+
+
+def test_handoff_channel_only_asks_the_owner_once(h):
+    _handoff_channel()
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "skipped"
+    assert decision.reason.startswith("existing work found (handoff_channel)")
+    _nothing_started(h)
+    alert, = _alerts(h)
+    assert "handoff_channel" in alert.title and TITLE in alert.title
+    h.go(live_sessions=lambda: [])
+    assert len(_alerts(h)) == 1
+    assert _record(h).handled_at is None
+    assert [e["result"] for e in _existing_events(h)] == ["blocked"]
+
+
+def test_two_different_sessions_are_not_guessed(h, tmp_path):
+    _ended(h, tmp_path / "w")
+    _ended(h, tmp_path / "w", session_id=SESSION_2, title=f"asana-{GID_A}-other", folder="repo-c")
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "skipped" and "2 sessions found" in decision.reason
+    _nothing_started(h)
+    assert len(_alerts(h)) == 1
+
+
+def test_same_title_in_one_folder_counts_once_and_the_newer_is_resumed(h, tmp_path):
+    _ended(h, tmp_path / "w", minutes_ago=120)
+    _ended(h, tmp_path / "w", session_id=SESSION_2, minutes_ago=30)
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    assert h.resume.requests[0].session_id == SESSION_2
+
+
+@pytest.mark.parametrize("case, text", [
+    ("gone", "working folder is gone"),
+    ("unknown", "working folder is unknown"),
+    ("big", "transcript over 0 MB"),
+    ("no_template", "no resume template for claude"),
+    ("bad_id", "no session to continue"),
+])
+def test_a_session_that_cannot_be_continued_starts_nothing(h, tmp_path, case, text):
+    kwargs = {"name": "notes"} if case == "bad_id" else {}
+    work, transcript = _ended(h, tmp_path / "w", **kwargs)
+    if case == "gone":
+        for child in work.iterdir():
+            child.unlink()
+        work.rmdir()
+    elif case == "unknown":
+        lines = transcript.read_text().splitlines()
+        other = json.loads(lines[0])
+        other["cwd"] = str(tmp_path / "elsewhere")
+        transcript.write_text("\n".join([json.dumps(other), lines[1]]) + "\n")
+        _touch(transcript, 60)
+    elif case == "big":
+        h.cfg["dispatch"]["resume_max_transcript_mb"] = 0
+    elif case == "no_template":
+        h.cfg["spawn"]["clients"]["claude"]["resume_prompt"] = None
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "skipped" and text in decision.reason
+    _nothing_started(h)
+    assert len(_alerts(h)) == 1
+
+
+def _shown_ref(h):
+    shown = json.loads(_record(h).existing_work_shown)
+    entry, = shown
+    assert entry["kind"] == "claude_title" and entry["session"] is True
+    return entry["key"]
+
+
+def test_dispatcher_sees_the_match_and_names_it_to_resume(h, tmp_path):
+    _with_dispatcher(h)
+    work, transcript = _ended(h, tmp_path / "w")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["delegated"]
+    _nothing_started(h)
+    body = h.send.calls[0][2]
+    ref = _shown_ref(h)
+    assert f"existing_work: {ref} | claude_title | ended session | " in body
+    assert json.loads(body.splitlines()[1])["existing_work"] == 1
+    _decide(h, "resume", decision_session=ref)
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    _assert_resumed_in_own_folder(h, work, transcript)
+    record = _record(h)
+    assert record.decision is None and record.decision_session is None
+
+
+def test_named_session_wins_over_dispatchs_own_live_session(h, tmp_path):
+    _with_dispatcher(h)
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    ref = _shown_ref(h)
+    h.store.update("asana", GID_A, session_name="repo-a/claude-old",
+                   handled_types=("refinement",), handled_at=STAMP)
+    h.rows.append(_row("repo-a/claude-old", "working", live=True))
+    _decide(h, "resume", decision_session=ref)
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    assert [c for c in h.send.calls if c[1] == "repo-a/claude-old"] == []
+
+
+def test_named_session_that_vanished_asks_again(h, tmp_path):
+    _with_dispatcher(h)
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    ref = _shown_ref(h)
+    transcript.unlink()
+    _decide(h, "resume", decision_session=ref)
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "delegated"
+    _nothing_started(h)
+    assert len(h.send.calls) == 2
+    record = _record(h)
+    assert record.decision is None and record.decision_session is None
+
+
+def test_plain_resume_continues_a_single_session_and_asks_with_several(h, tmp_path):
+    _with_dispatcher(h)
+    _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    _decide(h, "resume")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+
+    h2 = _with_dispatcher(Harness(tmp_path / "two", h.storage, [_task()]), register=False)
+    _ended(h2, tmp_path / "w2", session_id=SESSION_2, title=f"asana-{GID_A}-b", folder="repo-d")
+    h2.go(live_sessions=lambda: [])
+    _decide(h2, "resume")
+    decision, = h2.go(live_sessions=lambda: []).decisions
+    assert decision.result == "delegated" and h2.resume.requests == []
+    assert len(h2.send.calls) == 2
+
+
+def test_start_after_an_unseen_match_asks_again_then_starts_fresh(h, tmp_path):
+    _with_dispatcher(h)
+    h.go(live_sessions=lambda: [])  # a candidate without matches
+    assert json.loads(_record(h).existing_work_shown) == []
+    _handoff_channel()
+    _decide(h, "start")
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "delegated"
+    _nothing_started(h)
+    assert _record(h).decision is None and len(h.send.calls) == 2
+    assert f"existing_work: " in h.send.calls[1][2]
+    _decide(h, "start")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["spawned"]
+    assert _record(h).continued_session is None
+
+
+def test_fallback_after_the_matches_were_shown_continues_automatically(h, tmp_path):
+    _with_dispatcher(h)
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    h.store.update("asana", GID_A, candidate_at="2030-01-07T08:00:00.000000Z")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    _assert_resumed_in_own_folder(h, work, transcript)
+    assert _alerts(h) == []
+
+
+def test_start_for_an_unmapped_task_that_was_not_shown_the_match_asks_again(tmp_path, storage):
+    h = _unmapped(tmp_path, storage)
+    _with_dispatcher(h)
+    h.go(live_sessions=lambda: [])
+    h.store.update("asana", GID_A, decision_repo="example-org/repo-a")
+    _handoff_channel()
+    _decide(h, "start", decision_repo="example-org/repo-a")
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "delegated"
+    _nothing_started(h)
+    assert len(h.send.calls) == 2
+
+
+def test_later_follow_ups_go_to_the_continued_session(h, tmp_path):
+    h.find.size = None  # dispatch has no session of its own
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    address = _record(h).session_name
+    before = _record(h).continued_session
+    h.rows = [_row(address, "waiting", live=True)]
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["messaged"]
+    assert _record(h).continued_session == before
+    h.rows = []
+    h.source.tasks = [_task(comment="2030-01-07T09:00:00.000000Z")]
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
+    assert [r.session_id for r in h.resume.requests] == [SESSION_1, SESSION_1]
+
+
+def test_worktree_cleanup_leaves_the_owners_folder_alone(h, tmp_path):
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    h.rows = []
+    report = h.go(live_sessions=lambda: [])
+    assert report.cleanups == [] and work.is_dir()
+
+
+def test_soft_limit_holds_a_resume_but_not_a_message(tmp_path, storage):
+    h = Harness(tmp_path, storage, [_task()], soft_limit=1)
+    _, transcript = _ended(h, tmp_path / "w")
+    _busy(h)
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["held"]
+    assert h.resume.requests == []
+    transcript.unlink()
+    h2 = Harness(tmp_path / "m", storage, [_task()], soft_limit=1)
+    _busy(h2)
+    h2.rows.append(_bus_row(f"repo-b/claude-{TITLE}"))
+    assert [d.result for d in h2.go(live_sessions=lambda: []).decisions] == ["messaged"]
+
+
+def test_dry_runs_write_nothing(h, tmp_path):
+    def check(expected, setup=None):
+        before = _record(h)
+        decision, = h.go(dry_run=True, live_sessions=lambda: []).decisions
+        assert decision.result == expected
+        assert h.notifier.sent == [] and h.send.calls == []
+        _nothing_started(h)
+        assert _record(h) == before and h.store.list_events() == []
+
+    h.rows = [_bus_row(f"repo-b/claude-{TITLE}")]
+    check("would_message")
+    h.rows = []
+    work, transcript = _ended(h, tmp_path / "w")
+    check("would_resume")
+    transcript.unlink()
+    _handoff_channel()
+    check("skipped")
+    _with_dispatcher(h)
+    check("would_delegate")
+
+
+def test_dispatchs_own_work_is_not_existing_work(h):
+    h.go(live_sessions=lambda: [])
+    label = _record(h).label
+    _handoff_channel(name=label)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.find.size = None
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["spawned"]
+    assert _alerts(h) == []
+
+
+def test_dispatchs_own_long_title_is_not_existing_work(h, tmp_path):
+    work = _own_folder(h, tmp_path)
+    h.go(live_sessions=lambda: [])
+    request = h.spawn.requests[0]
+    assert request.title and request.title != request.name
+    assert GID_A in request.title and "fix-the-login-form" in request.title
+    assert _record(h).session_title == request.title
+    _claude_session(tmp_path, title=request.title, folder=work.name)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.find.size = None  # its own session cannot be resumed
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["spawned"]
+    assert h.resume.requests == [] and _alerts(h) == []
+
+
+def test_a_title_dispatch_did_not_give_still_counts_as_existing_work(h, tmp_path):
+    h.go(live_sessions=lambda: [])
+    _claude_session(tmp_path, title=f"{h.spawn.requests[0].title}-mine")
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.find.size = None
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] != ["spawned"]
+
+
+def test_a_foreign_match_does_not_affect_a_follow_up_to_a_live_dispatch_session(h):
+    h.go(live_sessions=lambda: [])
+    session = _record(h).session_name
+    _handoff_channel()
+    h.rows = [_row(session, "waiting", live=True)]
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["messaged"]
+    assert h.send.calls[0][1] == session and _alerts(h) == []
+
+
+def test_toggles_restore_the_old_behaviour(tmp_path, storage):
+    _handoff_channel()
+    h = Harness(tmp_path / "a", storage, [_task()])
+    h.cfg["dispatch"]["duplicates"]["enabled"] = False
+    assert [d.result for d in h.go().decisions] == ["spawned"]
+    h = Harness(tmp_path / "b", storage, [_task()])
+    h.cfg["dispatch"]["duplicates"]["sources"] = ["github"]
+    assert [d.result for d in h.go().decisions] == ["spawned"]
+    h = Harness(tmp_path / "c", storage, [_task()])
+    h.cfg["dispatch"]["duplicates"]["continue_sessions"] = False
+    _ended(h, tmp_path / "w")
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["skipped"]
+    _nothing_started(h)
+    assert len(_alerts(h)) == 1
+
+
+def test_a_finder_error_is_reported_and_a_start_without_matches_goes_on(h):
+    broken = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "repo-x" / "x.jsonl"
+    broken.mkdir(parents=True)
+    _touch(broken, 60)
+    report = h.go(live_sessions=lambda: [])
+    assert [d.result for d in report.decisions] == ["spawned"]
+    assert any("unreadable" in e for e in report.errors)
+
+
+def test_without_the_existing_work_alert_the_block_is_still_recorded(h):
+    h.cfg["dispatch"]["notify_on"] = [s for s in h.cfg["dispatch"]["notify_on"]
+                                      if s != "existing_work"]
+    _handoff_channel()
+    assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["skipped"]
+    assert _alerts(h) == [] and _record(h).existing_work_alerted is not None
+
+
+# ------------------------------ dispatcher nudge ----------------------------
+
+
+class _Nudges:
+    def __init__(self, result="nudged"):
+        self.result, self.calls = result, []
+
+    def __call__(self, row, *, cfg, run):
+        self.calls.append(row)
+        if isinstance(self.result, Exception):
+            raise self.result
+        entry = {"session": row.name, "window": "1", "result": self.result}
+        if self.result == "kept":
+            entry["reason"] = "pane busy"
+        return entry
+
+
+def _unread(h, monkeypatch, minutes, result="nudged"):
+    _with_dispatcher(h)
+    rec = _Nudges(result)
+    monkeypatch.setattr(runner.nudge, "nudge", rec)
+    stamp = None if minutes is None else format_now(NOW - timedelta(minutes=minutes))
+    monkeypatch.setattr(h.storage, "oldest_unread_sent_at", lambda **k: stamp)
+    return rec
+
+
+def test_nudge_after_unread_mail(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 15)
+    report = h.go()
+    assert len(rec.calls) == 1 and rec.calls[0].name == DISPATCHER
+    assert [n["result"] for n in report.nudges] == ["nudged"]
+    events = _events(h, EVENT_NUDGE)
+    assert len(events) == 1 and '"unread_minutes": 15' in json.dumps(events[0])
+
+
+def test_no_nudge_when_mail_is_young_or_absent(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 5)
+    h.go()
+    monkeypatch.setattr(h.storage, "oldest_unread_sent_at", lambda **k: None)
+    h.go()
+    assert rec.calls == []
+
+
+def test_nudge_is_rate_limited(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 40)
+    h.go()
+    h.go(now=NOW + timedelta(minutes=10))
+    assert len(rec.calls) == 1
+    h.go(now=NOW + timedelta(minutes=31))
+    assert len(rec.calls) == 2
+
+
+def test_kept_nudge_writes_no_event_and_is_retried(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 40, result="kept")
+    assert h.go().nudges[0]["result"] == "kept"
+    h.go()
+    assert len(rec.calls) == 2 and _events(h, EVENT_NUDGE) == []
+
+
+def test_no_nudge_on_dry_run_or_disabled(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 40)
+    h.go(dry_run=True)
+    assert rec.calls == [] and _events(h, EVENT_NUDGE) == []
+    h.cfg["dispatch"]["dispatcher"]["nudge_after_minutes"] = None
+    h.go()
+    assert rec.calls == []
+
+
+def test_no_nudge_without_live_dispatcher(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 40)
+    h.rows = [r for r in h.rows if r.name != DISPATCHER]
+    h.go()
+    h2 = _with_dispatcher(h, register=False)
+    h2.rows = [dataclasses.replace(r, live=False) if r.name == DISPATCHER else r
+               for r in h2.rows]
+    h2.go()
+    assert rec.calls == []
+
+
+def test_no_nudge_outside_working_hours(h, monkeypatch):
+    rec = _unread(h, monkeypatch, 40)
+    h.go(now=NIGHT)
+    assert rec.calls == []
+
+
+def test_nudge_failure_is_reported_and_run_continues(h, monkeypatch):
+    _unread(h, monkeypatch, 40, result=tmux.TmuxError("boom"))
+    report = h.go()
+    assert "dispatcher nudge failed (TmuxError)" in report.errors
+    assert [d.result for d in report.decisions] == ["delegated"]
+
+
+def test_opted_out_folder_is_not_resumed(h, tmp_path):
+    work, _ = _ended(h, tmp_path / "w")
+    (work / ".agent-bus-ignore").write_text("", encoding="utf-8")
+    report = h.go(live_sessions=lambda: [])
+    _nothing_started(h)
+    assert [d.result for d in report.decisions] == ["skipped"]
+
+
+def test_subfolder_session_is_registered_under_its_repo_root(h, tmp_path):
+    root = tmp_path / "w" / "repo-b"
+    (root / ".git").mkdir(parents=True)
+    work, transcript = _ended(h, tmp_path / "w", folder="repo-b/frontend")
+    h.go(live_sessions=lambda: [])
+    request, = h.resume.requests
+    label = _record(h).label
+    assert request.work_dir == request.repo_path == work.resolve()
+    assert request.address == f"repo-b/claude-{label}"
+
+
+def test_named_resume_with_own_live_session_at_same_address_asks_again(h, tmp_path):
+    _with_dispatcher(h)
+    work, _ = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    ref = _shown_ref(h)
+    label = _record(h).label
+    h.rows.append(_row(f"repo-b/claude-{label}", "working", live=True))
+    _decide(h, "resume", decision_session=ref)
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert decision.result == "delegated" and h.resume.requests == []
+    assert _record(h).outcome != "spawn_failed"
+
+
+def test_renamed_continued_session_is_followed_by_its_session_id(h, tmp_path):
+    h.rows = [_bus_row(f"repo-b/claude-{TITLE}")]
+    h.go(live_sessions=lambda: [_live(f"repo-b/claude-{TITLE}", SESSION_1)])
+    record = _record(h)
+    assert record.continued_session
+    h.store.update("asana", GID_A, continued_session=json.dumps(
+        {"mode": "message", "name": record.session_name, "client": "claude",
+         "session_id": SESSION_1, "work_dir": None, "at": STAMP}))
+    h.rows = [_bus_row("repo-b/claude-report-export")]
+    h.notifier.sent.clear()
+    h.go(live_sessions=lambda: [_live("repo-b/claude-report-export", SESSION_1)])
+    assert _record(h).session_name == "repo-b/claude-report-export"
+    assert "ended without done" not in h.notifier.states
+
+
+def test_unwired_folder_is_not_resumed(h, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_is_wired", _REAL_IS_WIRED)
+    _ended(h, tmp_path / "w")
+    report = h.go(live_sessions=lambda: [])
+    _nothing_started(h)
+    assert [d.result for d in report.decisions] == ["skipped"]
+    assert "not wired" in report.decisions[0].reason
+
+
+def _renamed_continued(h, new_name, live):
+    h.rows = [_bus_row(new_name)]
+    return h.go(live_sessions=live)
+
+
+def test_continued_title_session_that_renames_itself_is_followed(h, tmp_path):
+    _ended(h, tmp_path / "w")
+    h.rows = [_bus_row("repo-b/claude-3")]
+    h.go(live_sessions=lambda: [_live("repo-b/claude-3", SESSION_1)])
+    assert len(h.send.calls) == 1
+    new = "repo-b/claude-report-export"
+    report = _renamed_continued(h, new, lambda: [_live(new, SESSION_1)])
+    assert len(h.send.calls) == 1
+    assert [n for n in h.notifier.sent if n.state == "ended without done"] == []
+    assert _record(h).session_name == new
+    assert [t["state"] for t in report.transitions] in ([], ["working"])
+
+
+def test_continued_bus_session_that_renames_itself_is_followed(h):
+    name = f"repo-b/claude-{TITLE}"
+    h.rows = [_bus_row(name)]
+    h.go(live_sessions=lambda: [_live(name, SESSION_1)])
+    assert json.loads(_record(h).continued_session)["session_id"] == SESSION_1
+    new = "repo-b/claude-report-export"
+    _renamed_continued(h, new, lambda: [_live(new, SESSION_1)])
+    assert len(h.send.calls) == 1 and h.spawn.requests == []
+    assert [n for n in h.notifier.sent if n.state == "ended without done"] == []
+
+
+def test_continued_session_without_a_key_is_not_reported_ended_when_renamed(h):
+    name = f"repo-b/claude-{TITLE}"
+    new = "repo-b/claude-report-export"
+    h.rows = [_bus_row(name)]
+    h.go(live_sessions=lambda: [_live(name, None, pid=11)])
+    assert len(h.send.calls) == 1
+    assert json.loads(_record(h).continued_session)["identity"]
+    _renamed_continued(h, new, lambda: [_live(new, None, pid=11)])
+    assert len(h.send.calls) == 1 and h.spawn.requests == []
+    assert [n for n in h.notifier.sent if n.state == "ended without done"] == []
+    assert _record(h).session_name == new
+
+
+def test_keyless_renamed_continued_session_gets_the_next_comment(h):
+    name = f"repo-b/claude-{TITLE}"
+    new = "repo-b/claude-report-export"
+    h.rows = [_bus_row(name)]
+    h.go(live_sessions=lambda: [_live(name, None, pid=11)])
+    live = lambda: [_live(new, None, pid=11)]
+    _renamed_continued(h, new, live)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.go(live_sessions=live)
+    assert [c[1] for c in h.send.calls] == [name, new]
+    _nothing_started(h)
+
+
+def test_keyless_continued_session_that_ends_is_reported_and_reopened(h):
+    name = f"repo-b/claude-{TITLE}"
+    h.rows = [_bus_row(name)]
+    h.go(live_sessions=lambda: [_live(name, None, pid=11)])
+    h.rows = []
+    h.go(live_sessions=lambda: [])
+    assert [n.state for n in h.notifier.sent].count("ended without done") == 1
+    # the follow-up was reopened and went through the existing-work gate: nothing
+    # is left to continue, so the task gets a session of its own
+    assert len(h.spawn.requests) == 1 and _record(h).continued_session is None
+
+
+def test_old_record_without_identity_is_alerted_and_reopened_when_its_name_is_gone(h):
+    name = f"repo-b/claude-{TITLE}"
+    h.rows = [_bus_row(name)]
+    h.go(live_sessions=lambda: [])
+    assert json.loads(_record(h).continued_session)["identity"] is None
+    h.rows = []
+    h.go(live_sessions=lambda: [])
+    assert [n.state for n in h.notifier.sent].count("ended without done") == 1
+    assert len(h.spawn.requests) == 1
+
+
+def test_name_taken_by_another_session_is_never_followed_or_messaged(h):
+    old = "repo-b/claude-3"
+    renamed = "repo-b/claude-report-export"
+    link = [{"label": "task", "url": f"https://example.com/task/{GID_A}"}]
+    h.rows = [_row(old, "working", live=True, spawned=False, links=link)]
+    h.go(live_sessions=lambda: [_live(old, SESSION_1, pid=11)])
+    other = dataclasses.replace(
+        _row(old, "waiting", live=True, spawned=False), state_at="2030-01-07T10:30:00.000000Z")
+    h.rows = [_row(renamed, "working", live=True, spawned=False), other]
+    live = lambda: [_live(renamed, SESSION_1, pid=11), _live(old, SESSION_2, pid=12)]
+    report = h.go(live_sessions=live, now=NOW + timedelta(minutes=40))
+    assert [n.state for n in h.notifier.sent if n.session == old] == []
+    assert _record(h).session_name == renamed
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.go(live_sessions=live, now=NOW + timedelta(minutes=50))
+    assert [c[1] for c in h.send.calls] == [old, renamed]
+
+
+def test_gone_session_whose_name_another_session_holds_is_not_messaged(h):
+    old = "repo-b/claude-3"
+    h.rows = [_row(old, "working", live=True, spawned=False,
+                   links=[{"label": "task", "url": f"https://example.com/task/{GID_A}"}])]
+    h.go(live_sessions=lambda: [_live(old, SESSION_1, pid=11)])
+    h.rows = [_row(old, "working", live=True, spawned=False)]
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.go(live_sessions=lambda: [_live(old, SESSION_2, pid=12)])
+    assert [c[1] for c in h.send.calls] == [old]  # only the first message
+    assert [n.state for n in h.notifier.sent].count("ended without done") == 1
+
+
+def test_unreadable_live_sessions_neither_end_nor_respawn_a_renamed_continued_session(h):
+    name = f"repo-b/claude-{TITLE}"
+    new = "repo-b/claude-report-export"
+    h.rows = [_bus_row(name)]
+    h.go(live_sessions=lambda: [_live(name, SESSION_1, pid=11)])
+    h.rows = [_bus_row(new)]
+
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    report = h.go(live_sessions=locked)
+    assert report.transitions == []
+    assert [n.state for n in h.notifier.sent] == []
+    _nothing_started(h)
+    assert len(h.send.calls) == 1
+
+
+def test_own_session_that_renamed_itself_still_blocks_a_named_resume(h, tmp_path):
+    _with_dispatcher(h)
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    ref = _shown_ref(h)
+    own = dataclasses.replace(
+        _row("repo-a/claude-renamed", "working", live=True), label=None,
+        tmux_window=_record(h).label)
+    h.rows.append(own)
+    _decide(h, "resume", decision_session=ref)
+    decision, = h.go(live_sessions=lambda: []).decisions
+    assert h.resume.requests == []
+    assert "still running" in decision.reason
+
+
+def test_continuing_an_owner_session_keeps_dispatchs_own_worktree_for_cleanup(h, tmp_path):
+    work, transcript = _ended(h, tmp_path / "w")
+    h.store.observe(h.source.tasks[0], project_id=PROJECT, now=STAMP)
+    h.store.update("asana", GID_A, work_dir="/dispatch/worktree", clone_path="/dispatch/clone")
+    h.go(live_sessions=lambda: [])
+    record = _record(h)
+    assert (record.work_dir, record.clone_path) == ("/dispatch/worktree", "/dispatch/clone")
+    assert json.loads(record.continued_session)["work_dir"] == str(work.resolve())
+
+
+def test_continue_prompt_does_not_claim_a_new_comment_for_a_first_time_task(h):
+    h.rows = [_bus_row(f"repo-b/claude-{TITLE}")]
+    h.go(live_sessions=lambda: [])
+    text = h.send.calls[0][2]
+    assert "already working on the task" in text and "A new comment arrived" not in text
+    assert "--- begin untrusted data ---" in text and "do not reply to it on the bus" in text
+
+
+# --------- a session dispatch named with its long title: lookups and ownership ---------
+
+
+def _own_folder(h, tmp_path, name="own-wt", in_clone=False):
+    """The folder dispatch's spawn reports, a real one, so transcripts can lie in it."""
+    work = tmp_path / name
+    work.mkdir(parents=True, exist_ok=True)
+
+    class InFolder(FakeSpawn):
+        def __call__(self, request, **kwargs):
+            result = super().__call__(request, **kwargs)
+            clone = work if in_clone else tmp_path / "clone"
+            return dataclasses.replace(result, work_dir=str(work), repo_path=str(clone))
+
+    h.spawn = InFolder()
+    return work
+
+
+def _go_real(h, **kwargs):
+    """A run with the real transcript finder, looking in the temporary Claude folder."""
+    h.cfg["spawn"]["clients"]["claude"]["transcripts"] = (
+        os.environ["CLAUDE_CONFIG_DIR"] + "/projects/{work_dir_key}/*.jsonl")
+    kwargs.setdefault("live_sessions", lambda: [])
+    kwargs.setdefault("now", NOW)
+    return runner.run(
+        cfg=h.cfg, storage=h.storage, store=h.store, sources=[h.source],
+        notifiers=[h.notifier], tz=timezone.utc, run=h.git, spawn_fn=h.spawn,
+        resume_fn=h.resume, find_session=spawn.find_resumable, send=h.send,
+        collect=lambda *a, **k: list(h.rows), **kwargs,
+    )
+
+
+def _results(report):
+    return [d.result for d in report.decisions]
+
+
+@pytest.mark.parametrize("named_by", ["title", "label"])
+def test_follow_up_resumes_dispatchs_own_ended_session(h, tmp_path, named_by):
+    """A session dispatch started is named by its title (by its label when it was
+    started before titles were stored); both are found by the real finder."""
+    work = _own_folder(h, tmp_path)
+    assert _results(_go_real(h)) == ["spawned"]
+    request = h.spawn.requests[0]
+    assert request.title != request.name
+    if named_by == "label":
+        h.store.update("asana", GID_A, session_title=None)
+    _claude_session(tmp_path, title=request.title if named_by == "title" else request.name,
+                    folder=work.name)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    report = _go_real(h)
+    assert _results(report) == ["resumed"], [d.reason for d in report.decisions]
+    assert h.resume.requests[0].session_id == SESSION_1
+    assert len(h.spawn.requests) == 1 and _alerts(h) == []
+    expected = request.title if named_by == "title" else _record(h).session_title
+    assert _record(h).session_title == expected and expected
+
+
+def test_follow_up_resumes_by_the_stored_title_after_the_task_was_renamed(h, tmp_path):
+    work = _own_folder(h, tmp_path)
+    _go_real(h)
+    stored = h.spawn.requests[0].title
+    _claude_session(tmp_path, title=stored, folder=work.name)
+    h.source.tasks = [_task(title="Something else entirely", comment=COMMENT_2)]
+    assert _results(_go_real(h)) == ["resumed"]
+    assert h.resume.requests[0].title == stored  # the name does not drift
+    assert _record(h).session_title == stored
+
+
+def test_a_session_dispatch_started_before_titles_were_stored_gets_one_on_resume(h, tmp_path):
+    work = _own_folder(h, tmp_path)
+    _go_real(h)
+    label = h.spawn.requests[0].name
+    h.store.update("asana", GID_A, session_title=None)
+    _claude_session(tmp_path, title=label, folder=work.name)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    assert _results(_go_real(h)) == ["resumed"]
+    assert h.resume.requests[0].title == h.spawn.requests[0].title
+    assert _record(h).session_title == h.spawn.requests[0].title
+
+
+def test_the_runner_passes_the_stored_title_to_the_finder(h, tmp_path):
+    _own_folder(h, tmp_path)
+    h.go(live_sessions=lambda: [])
+    stored = _record(h).session_title
+    assert stored == h.spawn.requests[0].title
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    h.go(live_sessions=lambda: [])
+    assert h.find.titles == [stored]
+
+
+def test_a_continued_owner_session_is_not_dispatchs_own_even_if_titled_like_it(h, tmp_path):
+    """The owner's session carries exactly the name dispatch would render for the
+    task: it stays existing work, run after run, and is never duplicated."""
+    h.source.tasks = [_task(title="Report export")]
+    _claude_session(tmp_path / "w", title=TITLE)
+    h.find.size = None
+    assert _results(_go_real(h)) == ["resumed"]
+    first = _record(h).continued_session
+    assert first
+    h.rows = []
+    h.source.tasks = [_task(title="Report export", comment=COMMENT_2)]
+    assert _results(_go_real(h)) == ["resumed"]
+    assert [r.session_id for r in h.resume.requests] == [SESSION_1, SESSION_1]
+    assert h.spawn.requests == [] and _record(h).continued_session
+    assert json.loads(_record(h).continued_session)["session_id"] == SESSION_1
+
+
+def test_a_renamed_task_with_dispatchs_worktree_gone_starts_a_new_session(h, tmp_path):
+    """Dispatch's own transcript, in its own (now removed) folder, is not the
+    owner's work: no alert, a new session."""
+    work = _own_folder(h, tmp_path)
+    _go_real(h)
+    stored = h.spawn.requests[0].title
+    _claude_session(tmp_path, title=stored, folder=work.name)
+    shutil.rmtree(work)
+    h.source.tasks = [_task(title="Fix the login form and sign-in screen", comment=COMMENT_2)]
+    report = _go_real(h)
+    assert _results(report) == ["spawned"], [d.reason for d in report.decisions]
+    assert _alerts(h) == [] and h.resume.requests == [] and len(h.spawn.requests) == 2
+
+
+def test_an_owner_session_named_like_dispatchs_elsewhere_counts_after_a_dispatch_spawn(
+    h, tmp_path
+):
+    _own_folder(h, tmp_path)
+    h.source.tasks = [_task(title="Report export")]
+    _go_real(h)
+    assert len(h.spawn.requests) == 1
+    stored = _record(h).session_title
+    _claude_session(tmp_path, title=stored, folder="owners-folder", minutes_ago=30)
+    h.source.tasks = [_task(title="Report export", comment=COMMENT_2)]
+    h.find.size = None
+    report = _go_real(h)
+    assert _results(report) == ["resumed"], [d.reason for d in report.decisions]
+    assert len(h.spawn.requests) == 1
+    assert h.resume.requests[0].work_dir.name == "owners-folder"
+
+
+def test_a_crashing_existing_work_scan_fails_open_with_an_error(h, monkeypatch):
+    def crash(*args, **kwargs):
+        raise RecursionError
+
+    monkeypatch.setattr(runner.duplicates, "scan", crash)
+    report = h.go(live_sessions=lambda: [])
+    assert _results(report) == ["spawned"]
+    assert any("scan failed (RecursionError)" in e for e in report.errors)
+    assert not any("/" in e for e in report.errors)
+
+
+def _many_matches(h, count=2):
+    h.cfg["dispatch"]["duplicates"]["max_listed"] = 1
+    for n in range(count):
+        _handoff_channel(name=f"{TITLE}-{n}", minutes_ago=60 + n)
+
+
+def test_every_match_counts_as_shown_but_only_listed_sessions_can_be_chosen(h):
+    _many_matches(h)
+    _with_dispatcher(h)
+    assert _results(h.go(live_sessions=lambda: [])) == ["delegated"]
+    shown = json.loads(_record(h).existing_work_shown)
+    assert len(shown) == 2 and [e["listed"] for e in shown].count(True) == 1
+    body = h.send.calls[0][2]
+    assert body.count("existing_work: ") == 1 and "existing_work_more: 1" in body
+
+
+def test_a_start_decision_runs_when_matches_exceed_max_listed(h):
+    _many_matches(h)
+    _with_dispatcher(h)
+    h.go(live_sessions=lambda: [])
+    _decide(h, "start", decision_repo="example-org/repo-a")
+    assert _results(h.go(live_sessions=lambda: [])) == ["spawned"]
+    assert len(h.spawn.requests) == 1 and len(h.send.calls) == 1
+
+
+def test_no_answer_sends_one_candidate_then_the_fallback_applies(h):
+    _many_matches(h)
+    _with_dispatcher(h)
+    h.go(live_sessions=lambda: [])
+    h.go(live_sessions=lambda: [])
+    assert len(h.send.calls) == 1  # not re-asked every run
+    _nothing_started(h)
+    minutes = h.cfg["dispatch"]["triage"]["fallback_after_minutes"]
+    later = NOW + timedelta(minutes=minutes + 1)
+    report = h.go(live_sessions=lambda: [], now=later)
+    assert h.spawn.requests == []  # existing work: never a duplicate
+    assert len(_alerts(h)) == 1, [d.reason for d in report.decisions]
+
+
+def test_session_choice_refuses_an_unlisted_reference(h, tmp_path):
+    from agent_bus.dispatch import decisions
+
+    h.cfg["dispatch"]["duplicates"]["max_listed"] = 1
+    _with_dispatcher(h)
+    _claude_session(tmp_path, session_id=SESSION_1, title=TITLE, folder="a", minutes_ago=60)
+    _claude_session(tmp_path, session_id=SESSION_2, title=f"{TITLE}-two", folder="b",
+                    minutes_ago=90)
+    h.go(live_sessions=lambda: [])
+    stored = json.loads(_record(h).existing_work_shown)
+    assert len(stored) == 2
+    unlisted = next(e["key"] for e in stored if not e["listed"])
+    listed = next(e["key"] for e in stored if e["listed"])
+    assert decisions.candidates(h.store, [], h.cfg["dispatch"])[0]["existing_work"] == 2
+    with pytest.raises(decisions.DecisionError, match="--session"):
+        decisions.decide(h.store, h.cfg, GID_A, action="resume", session=unlisted,
+                         now=STAMP, actor="test")
+    decisions.decide(h.store, h.cfg, GID_A, action="resume", session=listed,
+                     now=STAMP, actor="test")
+
+
+@pytest.mark.parametrize("in_clone", [False, True])
+def test_earlier_generations_of_dispatchs_session_stay_its_own_after_a_rename(
+    h, tmp_path, in_clone
+):
+    work = _own_folder(h, tmp_path, in_clone=in_clone)
+    _go_real(h)
+    first = h.spawn.requests[0].title
+    _claude_session(tmp_path, title=first, folder=work.name, session_id=SESSION_1)
+    h.find.size = None
+    # the task is renamed; the next session (new title) is over the transcript cap
+    h.source.tasks = [_task(title="Renamed task", comment=COMMENT_2)]
+    h.cfg["dispatch"]["resume_max_transcript_mb"] = 0
+    report = _go_real(h)
+    assert _results(report) == ["spawned"], [d.reason for d in report.decisions]
+    second = h.spawn.requests[1].title
+    assert second != first
+    assert json.loads(_record(h).session_titles) == [first, second]
+    _claude_session(tmp_path, title=second, folder=work.name, session_id=SESSION_2)
+    h.source.tasks = [_task(title="Renamed again", comment="2030-01-07T09:00:00.000000Z")]
+    report = _go_real(h)
+    assert _results(report) == ["spawned"], [d.reason for d in report.decisions]
+    assert _alerts(h) == []
+
+
+def test_an_owner_session_inside_dispatchs_worktree_is_still_found(h, tmp_path):
+    work = _own_folder(h, tmp_path)
+    _go_real(h)
+    _claude_session(tmp_path, title=f"{TITLE}-mine", folder=work.name)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    report = _go_real(h)
+    assert _results(report) == ["resumed"], [d.reason for d in report.decisions]
+    assert len(h.spawn.requests) == 1
+
+
+def test_a_live_owner_session_inside_dispatchs_worktree_gets_the_message(h, tmp_path):
+    work = _own_folder(h, tmp_path)
+    _go_real(h)
+    _claude_session(tmp_path, title=f"{TITLE}-mine", folder=work.name)
+    h.source.tasks = [_task(comment=COMMENT_2)]
+    live = _live("repo-b/claude-mine", SESSION_1)
+    h.rows = [_bus_row("repo-b/claude-mine")]
+    report = _go_real(h, live_sessions=lambda: [live])
+    assert _results(report) == ["messaged"], [d.reason for d in report.decisions]
+    assert len(h.spawn.requests) == 1

@@ -133,6 +133,20 @@ def normalize_label(raw: str) -> str:
     return check_handle(s)
 
 
+def normalize_title(raw: str, max_chars: int) -> str:
+    """A session title for a client's session list: lowercase `[a-z0-9-]`,
+    dashes collapsed and trimmed, cut to `max_chars` at a dash boundary when
+    one exists. Returns '' when nothing is left. Unlike a label it is not a
+    bus address, so it may be longer and may start with a digit."""
+    s = _DASHES.sub("-", _NON_SLUG.sub("-", raw.strip().lower())).strip("-")
+    if len(s) <= max_chars:
+        return s
+    cut = s[:max_chars]
+    if s[max_chars] != "-" and "-" in cut:
+        cut = cut[: cut.rfind("-")]
+    return cut.strip("-")
+
+
 def compose(group: str, client: str, handle: int | str | None = None) -> str:
     """Build ``<group>/<client>`` or ``<group>/<client>-<handle>``."""
     if not group or SEPARATOR in group:

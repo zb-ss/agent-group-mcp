@@ -40,16 +40,32 @@ def _kept(row: Any, reason: str) -> dict:
     }
 
 
-def _window_reason(found: Sequence[tmux.WindowInfo]) -> str | None:
+def window_reason(
+    found: Sequence[tmux.WindowInfo], *, allow_attached: bool = False
+) -> str | None:
+    """Why the window cannot be used, or None. `allow_attached` skips the rule
+    about a window somebody is looking at (for callers that only type a line)."""
     if not found:
         return "no such window"
     if len(found) > 1:
         return "the window name is shared by several windows"
     if found[0].panes != 1:
         return "the window has several panes"
-    if found[0].active and found[0].session_attached:
+    if not allow_attached and found[0].active and found[0].session_attached:
         return "the window is shown in an attached session"
     return None
+
+
+def prompt_is_idle(
+    window_id: str, idle: Mapping, *, tmux_bin: str, timeout: float, run: Runner
+) -> bool:
+    """True when the pane's last lines match the client's idle, empty prompt.
+    The pane text only meets the pattern; it is never returned."""
+    text = tmux.capture_pane(
+        window_id, lines=idle["tail_lines"], escapes=idle["escapes"],
+        tmux_bin=tmux_bin, timeout=timeout, run=run,
+    )
+    return re.search(idle["pattern"], text, re.MULTILINE) is not None
 
 
 def _still_candidate(row: Any, fresh: Any, *, now: datetime, idle_minutes: float) -> bool:
@@ -72,15 +88,12 @@ def _check(
     common = {"tmux_bin": cfg["spawn"]["tmux_bin"], "timeout": cfg["spawn"]["tmux_timeout_seconds"],
               "run": run}
     found = tmux.windows(row.tmux_session, row.tmux_window, **common)
-    reason = _window_reason(found)
+    reason = window_reason(found)
     if reason:
         return reason, None
     if not _still_candidate(row, recheck(row.name), now=now, idle_minutes=idle_minutes):
         return "the session changed state during the check", None
-    text = tmux.capture_pane(
-        found[0].id, lines=idle["tail_lines"], escapes=idle["escapes"], **common
-    )
-    if not re.search(idle["pattern"], text, re.MULTILINE):
+    if not prompt_is_idle(found[0].id, idle, **common):
         return "the prompt is not idle or holds input", None
     return None, found[0].id
 

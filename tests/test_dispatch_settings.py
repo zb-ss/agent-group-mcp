@@ -33,6 +33,12 @@ BAD_VALUES = [
     ({"label": {"template": "t-{slug}"}}, "dispatch.label.template"),
     ({"label": {"template": "t{nope}"}}, "dispatch.label.template"),
     ({"label": {"gid_suffix_length": 0}}, "dispatch.label.gid_suffix_length"),
+    ({"session_title": {"template": "{nope}-{slug}"}}, "dispatch.session_title.template"),
+    ({"session_title": {"template": "{slug"}}, "dispatch.session_title.template"),
+    ({"session_title": {"template": "---"}}, "dispatch.session_title.template"),
+    ({"session_title": {"max_chars": 5}}, "dispatch.session_title.max_chars"),
+    ({"session_title": {"max_chars": 500}}, "dispatch.session_title.max_chars"),
+    ({"session_title": {"max_chars": "80"}}, "dispatch.session_title.max_chars"),
     ({"handoff_channel": "{unknown}"}, "dispatch.handoff_channel"),
     ({"max_spawns_per_run": -1}, "dispatch.max_spawns_per_run"),
     ({"defaults": {"worktree": "-bad"}}, "dispatch.defaults.worktree"),
@@ -90,6 +96,39 @@ BAD_VALUES = [
     ({"dispatcher": {"keep_alive": "yes"}}, "dispatch.dispatcher.keep_alive"),
     ({"triage": {"enabled": 1}}, "dispatch.triage.enabled"),
     ({"triage": {"fallback_after_minutes": 0}}, "dispatch.triage.fallback_after_minutes"),
+    ({"dispatcher": {"nudge_after_minutes": 0}}, "dispatch.dispatcher.nudge_after_minutes"),
+    ({"dispatcher": {"nudge_after_minutes": -1}}, "dispatch.dispatcher.nudge_after_minutes"),
+    ({"dispatcher": {"nudge_after_minutes": "10"}}, "dispatch.dispatcher.nudge_after_minutes"),
+    ({"dispatcher": {"nudge_after_minutes": True}}, "dispatch.dispatcher.nudge_after_minutes"),
+    ({"dispatcher": {"nudge_every_minutes": 0}}, "dispatch.dispatcher.nudge_every_minutes"),
+    ({"dispatcher": {"nudge_every_minutes": -1}}, "dispatch.dispatcher.nudge_every_minutes"),
+    ({"dispatcher": {"nudge_every_minutes": "10"}}, "dispatch.dispatcher.nudge_every_minutes"),
+    ({"dispatcher": {"nudge_every_minutes": True}}, "dispatch.dispatcher.nudge_every_minutes"),
+    ({"dispatcher": {"nudge_every_minutes": None}}, "dispatch.dispatcher.nudge_every_minutes"),
+    ({"duplicates": 5}, "dispatch.duplicates"),
+    ({"duplicates": {"enabled": 1}}, "dispatch.duplicates.enabled"),
+    ({"duplicates": {"handoffs": 1}}, "dispatch.duplicates.handoffs"),
+    ({"duplicates": {"claude_titles": 1}}, "dispatch.duplicates.claude_titles"),
+    ({"duplicates": {"continue_sessions": 1}}, "dispatch.duplicates.continue_sessions"),
+    ({"duplicates": {"sources": "asana"}}, "dispatch.duplicates.sources"),
+    ({"duplicates": {"sources": [1]}}, "dispatch.duplicates.sources"),
+    ({"duplicates": {"max_age_days": 0}}, "dispatch.duplicates.max_age_days"),
+    ({"duplicates": {"max_age_days": "30"}}, "dispatch.duplicates.max_age_days"),
+    ({"duplicates": {"max_age_days": None}}, "dispatch.duplicates.max_age_days"),
+    ({"duplicates": {"handoff_dir": 5}}, "dispatch.duplicates.handoff_dir"),
+    ({"duplicates": {"claude_projects_dir": 5}}, "dispatch.duplicates.claude_projects_dir"),
+    ({"duplicates": {"claude_tail_kb": 0}}, "dispatch.duplicates.claude_tail_kb"),
+    ({"duplicates": {"claude_tail_kb": 1.5}}, "dispatch.duplicates.claude_tail_kb"),
+    ({"duplicates": {"claude_tail_kb": True}}, "dispatch.duplicates.claude_tail_kb"),
+    ({"duplicates": {"max_listed": 0}}, "dispatch.duplicates.max_listed"),
+    ({"duplicates": {"max_listed": 1.5}}, "dispatch.duplicates.max_listed"),
+    ({"duplicates": {"max_listed": True}}, "dispatch.duplicates.max_listed"),
+    ({"duplicates": {"continue_playbook": None}}, "dispatch.duplicates.continue_playbook"),
+    ({"duplicates": {"continue_playbook": "Bad Name"}}, "dispatch.duplicates.continue_playbook"),
+    ({"duplicates": {"continue_playbook": 5}}, "dispatch.duplicates.continue_playbook"),
+    ({"duplicates": {"resume_quiet_minutes": -1}}, "dispatch.duplicates.resume_quiet_minutes"),
+    ({"duplicates": {"resume_quiet_minutes": "5"}}, "dispatch.duplicates.resume_quiet_minutes"),
+    ({"duplicates": {"resume_quiet_minutes": None}}, "dispatch.duplicates.resume_quiet_minutes"),
     ({"routing": {"enabled": "on"}}, "dispatch.routing.enabled"),
     ({"routing": {"clients": {"claude": {"weight": "x"}}}}, "dispatch.routing.clients.claude.weight"),
     ({"routing": {"clients": {"claude": {"types": {"a": "x"}}}}}, "dispatch.routing.clients.claude.types"),
@@ -704,3 +743,36 @@ def test_github_rule_without_repos_applies_everywhere_and_is_valid(bus_paths):
 def test_github_untrusted_alert_cap_default_and_zero(bus_paths):
     assert config.defaults()["dispatch"]["sources"]["github"]["max_untrusted_alerts_per_run"] == 3
     config.validate_user({"dispatch": {"sources": {"github": {"max_untrusted_alerts_per_run": 0}}}})
+
+
+def test_new_nudge_and_duplicates_values_are_valid(bus_paths):
+    cfg = _load_with(bus_paths, {"dispatch": {
+        "dispatcher": {"nudge_after_minutes": None},
+        "duplicates": {"resume_quiet_minutes": 0, "handoff_dir": "/tmp/store"},
+        "notify_on": ["existing_work"],
+    }})
+    assert cfg["dispatch"]["dispatcher"]["nudge_after_minutes"] is None
+    settings.validate(cfg["dispatch"])
+
+
+def _dup_cfg(**duplicates):
+    cfg = copy.deepcopy(config.defaults()["dispatch"])
+    cfg["duplicates"].update(duplicates)
+    return cfg
+
+
+def test_handoff_store_dir_resolution_order():
+    env = {"AGENT_HANDOFF_DIR": "/tmp/env-store", "XDG_DATA_HOME": "/tmp/xdg"}
+    assert settings.handoff_store_dir(_dup_cfg(handoff_dir="/tmp/store"), env) == Path("/tmp/store")
+    assert settings.handoff_store_dir(_dup_cfg(), env) == Path("/tmp/env-store")
+    assert settings.handoff_store_dir(_dup_cfg(), {"XDG_DATA_HOME": "/tmp/xdg"}) == Path("/tmp/xdg/agent-handoffs")
+    assert settings.handoff_store_dir(_dup_cfg(), {"AGENT_HANDOFF_DIR": "", "XDG_DATA_HOME": ""}) == (
+        Path("~/.local/share/agent-handoffs").expanduser()
+    )
+
+
+def test_claude_projects_dir_resolution_order():
+    env = {"CLAUDE_CONFIG_DIR": "/tmp/claude-cfg"}
+    assert settings.claude_projects_dir(_dup_cfg(claude_projects_dir="/tmp/proj"), env) == Path("/tmp/proj")
+    assert settings.claude_projects_dir(_dup_cfg(), env) == Path("/tmp/claude-cfg/projects")
+    assert settings.claude_projects_dir(_dup_cfg(), {}) == Path("~/.claude/projects").expanduser()

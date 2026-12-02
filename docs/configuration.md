@@ -37,8 +37,8 @@ stops `spawn` with an error naming it; `status` warns and carries on.
     "worktree_root": null,
     "carry_over": [],
     "clients": {
-      "claude": {"command": ["claude", "-n", "{name}", "--permission-mode", "auto"], "model": ["--model", "{model}"], "remote": ["--remote-control", "{name}"], "prompt": ["{prompt}"],
-        "resume": ["claude", "--resume", "{label}"],
+      "claude": {"command": ["claude", "-n", "{title}", "--permission-mode", "auto"], "model": ["--model", "{model}"], "remote": ["--remote-control", "{title}"], "prompt": ["{prompt}"],
+        "resume": ["claude", "--resume", "{title}"],
         "resume_prompt": ["claude", "--resume", "{session_id}", "--permission-mode", "auto"],
         "session_link": {"env": "CLAUDE_CODE_BRIDGE_SESSION_ID", "url": "https://claude.ai/code/{id}", "label": "Remote Control"},
         "idle_prompt": {"pattern": "^(\\x1b\\[[0-9;]*m)*\u276f\\s*(\\x1b\\[2m[^\\n]*)?$", "tail_lines": 8, "escapes": true},
@@ -68,6 +68,7 @@ stops `spawn` with an error naming it; `status` warns and carries on.
     "window_cleanup": {"enabled": false, "idle_minutes": 240, "max_per_run": 5},
     "working_hours": {"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:00", "end": "19:00"},
     "label": {"template": "t{gid_suffix}-{slug}", "gid_suffix_length": 8},
+    "session_title": {"template": "{source}-{gid}-{slug}", "max_chars": 80},
     "handoff_channel": "{label}",
     "templates_dir": null,
     "prompts_dir": null,
@@ -78,9 +79,10 @@ stops `spawn` with an error naming it; `status` warns and carries on.
     "schedule_tolerance_seconds": 30,
     "message_retention_days": 30,
     "drafts": {"sending_stale_minutes": 30},
-    "notify_on": ["waiting", "done", "ended", "spawn_failed", "notify", "needs_approval", "worktree_removed", "message", "draft_ready", "needs_owner", "incident_opened", "incident_closed", "incident_report"],
-    "dispatcher": {"client": "claude", "model": null, "label": "dispatcher", "group": "dispatcher", "dir": null, "playbook": "dispatcher", "remote": true, "keep_alive": false},
+    "notify_on": ["waiting", "done", "ended", "spawn_failed", "notify", "needs_approval", "worktree_removed", "message", "draft_ready", "needs_owner", "incident_opened", "incident_closed", "incident_report", "existing_work"],
+    "dispatcher": {"client": "claude", "model": null, "label": "dispatcher", "group": "dispatcher", "dir": null, "playbook": "dispatcher", "remote": true, "keep_alive": false, "nudge_after_minutes": 10, "nudge_every_minutes": 30},
     "triage": {"enabled": true, "fallback_after_minutes": 60},
+    "duplicates": {"enabled": true, "sources": ["asana"], "handoffs": true, "claude_titles": true, "max_age_days": 30, "handoff_dir": null, "claude_projects_dir": null, "claude_tail_kb": 512, "max_listed": 5, "continue_sessions": true, "continue_playbook": "continue", "resume_quiet_minutes": 10},
     "routing": {"enabled": false, "clients": {"claude": {"weight": 3, "types": {}, "per_complexity": 1, "models": []}, "codex": {"weight": 2, "types": {}, "per_complexity": 0, "models": []}, "agy": {"weight": 2, "types": {}, "per_complexity": 0, "models": []}}, "complexity": {"max": 5, "signals": []}, "overrides": [],
       "quota": {"enabled": false, "max_age_minutes": 30, "snapshot_dir": null, "record_min_interval_seconds": 20, "weight": 0.5, "min_remaining_percent": 5, "exhausted_factor": 0.0, "reset_soon_minutes": 30, "reset_soon_factor": 0.5,
         "clients": {"claude": {"reader": "snapshot"}, "codex": {"reader": "codex_sessions", "sessions_dir": "~/.codex/sessions", "max_days": 2, "max_files": 5, "max_tail_bytes": 262144}}}},
@@ -128,6 +130,18 @@ stops `spawn` with an error naming it; `status` warns and carries on.
 }
 ```
 
+- `dispatch.dispatcher.nudge_after_minutes` (`10`; `null` turns it off) and
+  `nudge_every_minutes` (`30`): when dispatch mail to the dispatcher has been
+  unread that long, a real run types one fixed line into its tmux window, at
+  most once per `nudge_every_minutes`. `dispatch.triage` hands candidates to
+  the dispatcher; `dispatch.duplicates` looks for existing work on a task
+  before a session is started and continues it (message or reopen) instead of
+  starting a second one. `dispatch.notify_on` lists the alert events, now
+  including `existing_work`; a config that sets it itself must add the new
+  event. `dispatch.session_title` (`{"template": "{source}-{gid}-{slug}",
+  "max_chars": 80}`) is the longer title the client shows for a dispatched
+  session, while `dispatch.label` stays the short bus address and window
+  name; client templates reach it as `{title}`. Every key is described in [Dispatching tasks](dispatch.md#configuration-reference).
 - `repos.roots`: folders scanned (to `scan_depth`) for clones the roster
   does not know, for example `["~/code"]`. `repos.clone_root` is where
   `--clone` clones to; `clone_url` builds the URL from `{host}` and
@@ -238,7 +252,8 @@ stops `spawn` with an error naming it; `status` warns and carries on.
   runs, `model` is added with `--model`, `remote` unless `--no-remote`, and
   `prompt` last. A fragment set to `null` is not available: `--model` for a
   client with `"model": null` exits 2. Placeholders: `{name}` (the
-  `--name`), `{label}`, `{address}`, `{model}`, `{repo}`, `{dir}` (the work
+  `--name`), `{label}`, `{title}` (the session title: the dispatch session
+  title, else the label), `{address}`, `{model}`, `{repo}`, `{dir}` (the work
   folder), `{prompt_file}`, and `{prompt}`. Every argument is shell-quoted
   except `{prompt}`, which becomes `"$(cat <prompt file>)"`, so the prompt
   never appears in the tmux command line. `worktree_links` is described
@@ -259,8 +274,10 @@ stops `spawn` with an error naming it; `status` warns and carries on.
 - A client's `resume` list is how `dispatch status` tells you to reopen a
   spawned session; it is printed after `cd` into the session's folder,
   because clients list and look up sessions by working directory.
-  Placeholders: `{label}` (the spawn label) and `{dir}`. The defaults are
-  `claude --resume {label}` (spawn names a Claude session after its label)
+  Placeholders: `{label}` (the spawn label), `{title}` (the exact session
+  title the spawn stored, the label when it stored none) and `{dir}`. The
+  defaults are `claude --resume {title}` (a session started by dispatch is
+  named by its long title, one started by `agent-bus spawn` by its label)
   and `codex resume` (the picker, filtered to that folder). agy and
   opencode have `null`, so no command is shown for them.
 

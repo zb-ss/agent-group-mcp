@@ -78,6 +78,24 @@ _TOP_SCHEMA = {
 _DRAFTS_SCHEMA = {
     "sending_stale_minutes": (lambda v: _is_int(v) and v >= 1, "an integer >= 1", False),
 }
+_DUPLICATES_SCHEMA = {
+    "enabled": (_is_bool, "a boolean", False),
+    "sources": (_is_str_list, "a list of strings", False),
+    "handoffs": (_is_bool, "a boolean", False),
+    "claude_titles": (_is_bool, "a boolean", False),
+    "max_age_days": (lambda v: _is_number(v) and v > 0, "a number > 0", False),
+    "handoff_dir": (_is_str, "a string or null", True),
+    "claude_projects_dir": (_is_str, "a string or null", True),
+    "claude_tail_kb": (lambda v: _is_int(v) and v >= 1, "an integer >= 1", False),
+    "max_listed": (lambda v: _is_int(v) and v >= 1, "an integer >= 1", False),
+    "continue_sessions": (_is_bool, "a boolean", False),
+    "continue_playbook": (
+        lambda v: _is_str(v) and PLAYBOOK_NAME.fullmatch(v) is not None,
+        "a playbook name (lowercase letters, digits and dashes)",
+        False,
+    ),
+    "resume_quiet_minutes": (lambda v: _is_number(v) and v >= 0, "a number >= 0", False),
+}
 _DEFAULTS_SCHEMA = {
     "client": (_is_str, "a string", False),
     "model": (_is_str, "a string or null", True),
@@ -339,6 +357,37 @@ def _check_label(section: Any) -> None:
         )
 
 
+_TITLE_PLACEHOLDERS = "{source}, {gid}, {gid_suffix}, {slug}, {type} and {label}"
+_TITLE_MIN_CHARS, _TITLE_MAX_CHARS = 24, 200
+
+
+def _check_session_title(section: Any) -> None:
+    _require(_is_obj(section), "session_title", "an object")
+    template = section.get("template")
+    _require(_is_str(template), "session_title.template", "a string")
+    max_chars = section.get("max_chars")
+    _require(
+        _is_int(max_chars) and _TITLE_MIN_CHARS <= max_chars <= _TITLE_MAX_CHARS,
+        "session_title.max_chars",
+        f"an integer from {_TITLE_MIN_CHARS} to {_TITLE_MAX_CHARS}",
+    )
+    try:
+        rendered = template.format(
+            source="asana", gid=_SAMPLE_GID, gid_suffix=_SAMPLE_SUFFIX,
+            slug=_SAMPLE_SLUG, type="refinement", label="label",
+        )
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
+        raise ConfigError(
+            f"dispatch.session_title.template must render from the placeholders "
+            f"{_TITLE_PLACEHOLDERS} ({type(exc).__name__}: {exc})"
+        ) from exc
+    if not identity.normalize_title(rendered, max_chars):
+        raise ConfigError(
+            f"dispatch.session_title.template renders an empty title; "
+            f"placeholders: {_TITLE_PLACEHOLDERS}"
+        )
+
+
 def _check_handoff_channel(template: str) -> None:
     try:
         template.format(label="label", repo="repo", gid=_SAMPLE_GID, type="refinement")
@@ -404,6 +453,7 @@ RULE_KEYS = frozenset({"type", "section", "title", "project", "handled_as", "new
 NOTIFY_EVENTS = (
     "waiting", "done", "ended", "spawn_failed", "notify", "needs_approval", "worktree_removed",
     "message", "draft_ready", "needs_owner", "incident_opened", "incident_closed", "incident_report",
+    "existing_work",
 )
 
 
@@ -874,6 +924,18 @@ def _check_dispatcher(section: Any) -> None:
     )
     _require(_is_bool(section.get("remote")), "dispatcher.remote", "a boolean")
     _require(_is_bool(section.get("keep_alive")), "dispatcher.keep_alive", "a boolean")
+    after = section.get("nudge_after_minutes")
+    _require(
+        after is None or (_is_number(after) and after > 0),
+        "dispatcher.nudge_after_minutes",
+        "a number > 0 or null",
+    )
+    every = section.get("nudge_every_minutes")
+    _require(
+        _is_number(every) and every > 0,
+        "dispatcher.nudge_every_minutes",
+        "a number > 0",
+    )
 
 
 def _check_triage(section: Any) -> None:
@@ -1114,6 +1176,11 @@ def _check_incident(section: Any) -> None:
     _require(_is_valid_label(section.get("label_prefix")), "incident.label_prefix", _LABEL_WANTED)
 
 
+def _check_duplicates(section: Any) -> None:
+    _require(_is_obj(section), "duplicates", "an object")
+    _check_section(section, _DUPLICATES_SCHEMA, "dispatch.duplicates")
+
+
 def _check_drafts(section: Any) -> None:
     _require(_is_obj(section), "drafts", "an object")
     _check_section(section, _DRAFTS_SCHEMA, "dispatch.drafts")
@@ -1127,6 +1194,7 @@ def validate(section: Any) -> None:
     _check_window_cleanup(section.get("window_cleanup"))
     _check_working_hours(section.get("working_hours"))
     _check_label(section.get("label"))
+    _check_session_title(section.get("session_title"))
     _check_handoff_channel(section["handoff_channel"])
     _check_defaults(section.get("defaults"))
     _check_types(section.get("types"))
@@ -1136,6 +1204,7 @@ def validate(section: Any) -> None:
     _check_timer(section.get("timer"))
     _check_dispatcher(section.get("dispatcher"))
     _check_triage(section.get("triage"))
+    _check_duplicates(section.get("duplicates"))
     _check_routing(section.get("routing"))
     _check_decision_model(section.get("decision_model"))
     _check_scanner(section.get("scanner"))
@@ -1278,6 +1347,28 @@ def timer_output_path(dispatch_cfg: Mapping) -> Path:
 
 def dispatcher_dir(dispatch_cfg: Mapping) -> Path:
     return _configured_or(dispatch_cfg["dispatcher"].get("dir"), "dispatcher")
+
+
+def handoff_store_dir(dispatch_cfg: Mapping, env: Mapping[str, str]) -> Path:
+    """Where the handoff store lives; never touches the disk."""
+    configured = dispatch_cfg["duplicates"].get("handoff_dir")
+    if configured:
+        return Path(configured).expanduser()
+    if env.get("AGENT_HANDOFF_DIR"):
+        return Path(env["AGENT_HANDOFF_DIR"]).expanduser()
+    if env.get("XDG_DATA_HOME"):
+        return Path(env["XDG_DATA_HOME"]).expanduser() / "agent-handoffs"
+    return Path("~/.local/share/agent-handoffs").expanduser()
+
+
+def claude_projects_dir(dispatch_cfg: Mapping, env: Mapping[str, str]) -> Path:
+    """Where Claude Code keeps its session files; never touches the disk."""
+    configured = dispatch_cfg["duplicates"].get("claude_projects_dir")
+    if configured:
+        return Path(configured).expanduser()
+    if env.get("CLAUDE_CONFIG_DIR"):
+        return Path(env["CLAUDE_CONFIG_DIR"]).expanduser() / "projects"
+    return Path("~/.claude/projects").expanduser()
 
 
 def incident_dir(dispatch_cfg: Mapping) -> Path:

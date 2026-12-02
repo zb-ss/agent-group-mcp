@@ -3,6 +3,72 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
+## Unreleased
+
+Dispatch no longer starts a second session for a task you already work on:
+it finds your existing session and continues it. An idle dispatcher is also
+woken when dispatch mail stays unread.
+
+### Added
+
+- Existing-work check before a session start (`dispatch.duplicates`): the
+  task id is searched in bus session names, topics and links, handoff channel
+  names and Claude Code session titles. Sessions, channels and titles dispatch
+  made itself do not count.
+- Dispatch continues the owner's existing session instead of starting a
+  duplicate: a live session gets a bus message, an ended Claude Code session
+  is reopened in its own folder with the client's `resume_prompt` template.
+- `agent-bus dispatch decide TASK_ID --action resume --session REF` continues
+  a session a candidate listed.
+- `agent-bus dispatch status` prints a `continued:` line for a continued
+  session, and `dispatch decisions` an `existing_work` row.
+- The `existing_work` alert: existing work was found and dispatch could not
+  continue it (only a handoff channel, several sessions, folder gone, still
+  running or unknown). It is sent once per set of matches.
+- Dispatcher nudge: when dispatch mail to the dispatcher stays unread, a real
+  run types one fixed line into its tmux window at its idle prompt
+  (`dispatcher.nudge_after_minutes`, `dispatcher.nudge_every_minutes`).
+- Dispatched sessions get a full session title: `dispatch.session_title`
+  (`{source}-{gid}-{slug}`, 80 characters) built from the whole task title, for
+  example `asana-1200000000000001-report-export-for-the-finance-team`. The
+  short label stays the bus address, tmux window, worktree folder and branch.
+- A `{title}` placeholder for client command templates; it is the label
+  wherever no dispatch title exists (`agent-bus spawn`, the dispatcher, older
+  configs), so templates that use `{name}` keep working.
+- Candidates list existing work (`existing_work` lines, `existing_work` and
+  `existing_sessions` in `candidates --json`).
+
+### Changed
+
+- The default Claude Code template names the session and its Remote Control
+  entry with `{title}` instead of `{name}`. A config that overrides the
+  `claude` template keeps `{name}` (the short label) until you change it.
+- The default `dispatch.duplicates.continue_playbook` is the new `continue`
+  template, the prompt a continued session gets.
+- A task with existing work no longer gets a second session from the fixed
+  rules or the fallback.
+- Dispatch may message or reopen sessions it did not start. Reopened ones run
+  with the `resume_prompt` template, which includes `--permission-mode auto`
+  by default.
+- A `start` decided before a match was shown is reopened and the candidate is
+  sent again with the matches.
+- `dispatch run --json` has a `nudges` list.
+- If you set your own `notify_on`, add `existing_work` to get the alert.
+- `dispatch.db` step 8 adds six columns (a database at the previous step is
+  still readable without migrating).
+- Dispatch stores the exact session title of each session it starts, and
+  `dispatch` follow-ups, `agent-bus resume` and the `resume:` line of `status`
+  find a Claude Code session by that title (or by the label for a session
+  started before titles were stored). The default `resume` template is
+  `claude --resume {title}`.
+
+### Upgrading
+
+- The bus database migrates to step 9 on first use (a nullable
+  `spawns.session_title` column). A copy is kept next to it as
+  `bus.db.pre-migrate-<version>`, and an older build keeps working against the
+  migrated database.
+
 ## 0.8.1
 
 Message alerts say which email they mean, and a backlog of messages

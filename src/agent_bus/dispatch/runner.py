@@ -10,6 +10,8 @@ never an argv.
 from __future__ import annotations
 
 import fcntl
+import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -20,15 +22,18 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
-from .. import authority, commands, identity, repo_identity, spawn, status, tmux
+from .. import (
+    authority, clients, commands, identity, repo_identity, resolution, spawn, status, tmux,
+)
 from ..config import ConfigError
 from ..spawn import SpawnError, SpawnRequest
 from ..clients import agy as agy_client
 from ..clients.base import ResumableSession
 from ..storage import TIMESTAMP_FORMAT, Storage, UnknownRecipientError
+from ..sessions import SessionRegistry
 from . import (
-    classify, cleanup, decision_model, messages, playbook, routing, scan, settings, triage,
-    windows,
+    classify, cleanup, decision_model, duplicates, messages, nudge, playbook, routing, scan,
+    settings, triage, windows,
 )
 from .asana import AsanaSource
 from .github import GithubSource
@@ -54,6 +59,8 @@ from .store import (
     EVENT_APPROVAL_REQUEST,
     EVENT_CANDIDATE,
     EVENT_EXECUTED,
+    EVENT_EXISTING_WORK,
+    EVENT_NUDGE,
     EVENT_ROUTING,
     EVENT_WINDOW_CLOSED,
     TRIAGE_FIELDS,
@@ -81,7 +88,7 @@ _SPAWN_FAILURES = (SpawnError, ConfigError, PlaybookError, OSError)
 _CLEAR_TRIAGE: dict[str, None] = dict.fromkeys(TRIAGE_FIELDS)
 _REOPEN: dict[str, None] = dict.fromkeys(
     ("decision", "decision_at", "decision_reason", "decision_repo", "decision_client",
-     "decision_model", "decision_clone")
+     "decision_model", "decision_clone", "decision_session")
 )
 _DECISIONS_TO_EXECUTE = ("start", "resume")
 
@@ -108,6 +115,7 @@ class RunReport:
     transitions: list[dict] = field(default_factory=list)
     cleanups: list[dict] = field(default_factory=list)
     windows: list[dict] = field(default_factory=list)
+    nudges: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     messages: list[dict] = field(default_factory=list)
 
@@ -150,6 +158,12 @@ class _Ctx:
     # per source: untrusted-author alerts sent / held back in this run
     untrusted_alerts: dict[str, int] = field(default_factory=dict)
     untrusted_held: dict[str, int] = field(default_factory=dict)
+    # existing-work search: the per-run index (built lazily once) and the live
+    # sessions of the bus (read lazily once)
+    existing: Any | None = None
+    live_sessions: Callable[[], Sequence[Any]] | None = None
+    liveness: Any | None = None
+    liveness_read: bool = False
 
     @property
     def stamp(self) -> str:
@@ -293,10 +307,56 @@ def _transition(ctx: _Ctx, record: TaskRecord, rows: Sequence[Any]) -> None:
     )
 
 
+FOLLOW_NONE, FOLLOW_LIVE, FOLLOW_GONE, FOLLOW_UNKNOWN = "none", "live", "gone", "unknown"
+
+
+def _follow(ctx: _Ctx, record: TaskRecord) -> tuple[str, str | None]:
+    """(how the owner's continued session stands, its current name).
+
+    The session is followed by its identity (server process and client
+    address, then its session key), never by the name it had: it may have
+    renamed itself, and another session may hold the old name now.
+    `live`: it runs, under that name. `gone`: it is no longer live (only said
+    for a session dispatch messaged; the name it had belongs to nobody
+    dispatch knows). `unknown`: the live sessions could not be read. `none`:
+    nothing is stored to follow it by."""
+    info = duplicates.continued(record.continued_session)
+    if not info:
+        return FOLLOW_NONE, None
+    who, session_id = info.get("identity"), info.get("session_id")
+    if not who and not session_id:
+        return FOLLOW_NONE, None
+    liveness = _liveness(ctx)
+    if liveness is None:
+        return FOLLOW_UNKNOWN, None
+    name = liveness.name_of(identity=who, session_id=session_id)
+    if name is not None and any(r.name == name for r in ctx.rows):
+        return FOLLOW_LIVE, name
+    if info.get("mode") != duplicates.MODE_MESSAGE:
+        return FOLLOW_NONE, None
+    return (FOLLOW_UNKNOWN if name is not None else FOLLOW_GONE), None
+
+
+def _followed_record(ctx: _Ctx, record: TaskRecord, name: str | None) -> TaskRecord:
+    if not name or name == record.session_name:
+        return record
+    if ctx.dry_run:
+        return replace(record, session_name=name)
+    return ctx.store.update(record.source, record.task_id, session_name=name)
+
+
 def _transitions(ctx: _Ctx) -> None:
     for record in ctx.store.list_tasks():
-        if record.session_name and record.outcome in _WATCHED_OUTCOMES:
-            _transition(ctx, record, ctx.rows)
+        if not (record.session_name and record.outcome in _WATCHED_OUTCOMES):
+            continue
+        how, name = _follow(ctx, record)
+        if how == FOLLOW_UNKNOWN:
+            continue  # neither ended nor alive: look again next run
+        rows = ctx.rows
+        if how == FOLLOW_GONE:
+            # The old name may be held by an unrelated session now.
+            rows = [r for r in ctx.rows if r.name != record.session_name]
+        _transition(ctx, _followed_record(ctx, record, name), rows)
 
 
 def _cleanup_paths(record: TaskRecord, row: Any | None) -> tuple[str, str] | None:
@@ -350,6 +410,32 @@ def _cleanup(ctx: _Ctx) -> None:
             ctx.report.cleanups.append({**entry, "result": "would_remove"})
         else:
             _remove_worktree(ctx, record, entry, Path(work_dir), Path(clone), timeout)
+
+
+def _nudge_dispatcher(ctx: _Ctx) -> None:
+    """Wake an idle dispatcher that has not read its dispatch mail. Never stops the run."""
+    limits = ctx.dispatch["dispatcher"]
+    after = limits["nudge_after_minutes"]
+    if ctx.dry_run or after is None or ctx.dispatcher is None:
+        return
+    try:
+        oldest = ctx.storage.oldest_unread_sent_at(
+            to=ctx.dispatcher.name, from_agent=ctx.dispatch["bus_sender"])
+        waited = _minutes_since(ctx, oldest) if oldest else None
+        if waited is None or waited < after:
+            return
+        last = ctx.store.list_events(event=EVENT_NUDGE, limit=1)
+        since = _minutes_since(ctx, last[-1]["at"]) if last else None
+        if since is not None and since < limits["nudge_every_minutes"]:
+            return
+        entry = nudge.nudge(ctx.dispatcher, cfg=ctx.cfg, run=ctx.run)
+        ctx.report.nudges.append(entry)
+        if entry["result"] == "nudged":
+            ctx.store.log_event(
+                at=ctx.stamp, event=EVENT_NUDGE, actor="runner",
+                detail={"session": entry["session"], "unread_minutes": int(waited)})
+    except (tmux.TmuxError, OSError, sqlite3.Error) as exc:
+        ctx.report.errors.append(f"dispatcher nudge failed ({type(exc).__name__})")
 
 
 def _close_windows(ctx: _Ctx, collect) -> None:
@@ -598,8 +684,11 @@ def _triage(
 
 def _send_candidate(
     ctx: _Ctx, task: Task, record: TaskRecord | None, type_: str, project: Mapping,
-    label: str, unmapped: bool,
+    label: str, unmapped: bool, *, matches: list | None = None, targets: list | None = None,
 ) -> TaskDecision | None:
+    if matches is None:
+        matches, targets = _existing_work(ctx, task, record, type_, label, project)
+    targets = targets or []
     if unmapped:
         why = "unmapped_project"
     else:
@@ -610,18 +699,33 @@ def _send_candidate(
         session=_existing_session(ctx, label, record),
         over_soft_limit=_over_soft_limit(ctx, record),
         max_chars=ctx.dispatch["title_max_chars"],
+        existing_work=matches, sessions=duplicates.session_states(targets),
+        max_listed=ctx.dispatch["duplicates"]["max_listed"],
     )
     try:
         ctx.send(from_agent=ctx.dispatch["bus_sender"], to=ctx.dispatcher.name, body=body)
     except (UnknownRecipientError, ValueError):
         return None
-    fields: dict[str, Any] = {"candidate_type": type_, "candidate_at": ctx.stamp, "label": label}
+    fields: dict[str, Any] = {
+        "candidate_type": type_, "candidate_at": ctx.stamp, "label": label,
+        # every match reported; those past `max_listed` are only counted in the
+        # message, so they cannot be chosen with --session
+        "existing_work_shown": duplicates.shown(
+            matches, targets,
+            listed={m.key for m in triage.listed_matches(
+                matches, duplicates.session_states(targets),
+                ctx.dispatch["duplicates"]["max_listed"])}),
+    }
+    if record is not None and record.decision:
+        fields.update(_REOPEN)  # the candidate is pending again
     if not unmapped:
         fields["repo"] = project["repo"]
     ctx.store.update(task.source, task.task_id, **fields)
     ctx.store.log_event(
         at=ctx.stamp, event=EVENT_CANDIDATE, actor="runner", source=task.source,
-        task_id=task.task_id, detail={"type": type_, "reason": why, "to": ctx.dispatcher.name},
+        task_id=task.task_id,
+        detail={"type": type_, "reason": why, "to": ctx.dispatcher.name,
+                "existing_work": len(matches)},
     )
     return _decision(ctx, task, type_, "triage", "delegated", label=label)
 
@@ -822,13 +926,19 @@ def _hold(
 
 
 def _session_rows(ctx: _Ctx, label: str, record: TaskRecord | None) -> list:
-    """The status rows of this task's session (a renamed session has moved)."""
+    """The status rows of this task's session (a renamed session has moved).
+    The name of an owner's session that is no longer live is nobody's."""
+    barred = None
+    if record is not None and record.session_name and _follow(ctx, record)[0] == FOLLOW_GONE:
+        barred = record.session_name
     return [
         row for row in ctx.rows
-        if row.name == (record.session_name if record else None)
-        or row.label == label
-        or (row.spawned and row.tmux_window == label)
-        or (record is not None and find_row([row], record) is not None)
+        if row.name != barred and (
+            row.name == (record.session_name if record else None)
+            or row.label == label
+            or (row.spawned and row.tmux_window == label)
+            or (record is not None and find_row([row], record) is not None)
+        )
     ]
 
 
@@ -932,12 +1042,18 @@ def _values(
     }
 
 
-def _request(project: Mapping, label: str, prompt: Path) -> SpawnRequest:
+def _request(project: Mapping, label: str, prompt: Path, title: str | None = None) -> SpawnRequest:
     return SpawnRequest(
         repo=project["repo"], client=project["client"], name=label, prompt_file=prompt,
         model=project["model"], worktree=project["worktree"],
-        clone=project["clone"], remote=project["remote"],
+        clone=project["clone"], remote=project["remote"], title=title,
     )
+
+
+def _title_for(ctx: _Ctx, task: Task, type_: str, label: str) -> str:
+    """The session title the client shows (the label's longer sibling)."""
+    return classify.build_title(
+        task, type_, label, ctx.dispatch["session_title"], ctx.dispatch["label"])
 
 
 def _label_for(ctx: _Ctx, task: Task, type_: str) -> tuple[str | None, str | None]:
@@ -952,12 +1068,374 @@ def _label_for(ctx: _Ctx, task: Task, type_: str) -> tuple[str | None, str | Non
     return label, None
 
 
+# ------------------------- existing work (the owner's) ------------------------
+
+
+def _liveness(ctx: _Ctx) -> Any | None:
+    """The live sessions of the bus, read once per run; None when unreadable."""
+    if not ctx.liveness_read:
+        ctx.liveness_read = True
+        try:
+            ctx.liveness = duplicates.liveness(ctx.live_sessions())
+        except (sqlite3.Error, OSError, subprocess.SubprocessError) as exc:
+            ctx.report.errors.append(
+                f"existing-work search: live sessions unreadable ({type(exc).__name__})"
+            )
+    return ctx.liveness
+
+
+@dataclass(frozen=True)
+class _OwnWork:
+    """What dispatch started for a task, identified by what it stored."""
+
+    channels: frozenset[str] = frozenset()  # handoff channel names
+    titles: frozenset[str] = frozenset()  # Claude Code session names
+    folders: frozenset[str] = frozenset()  # project folders those sessions ran in
+
+
+_FINDER_FAILURES = (OSError, ValueError, RecursionError, LookupError, TypeError)
+
+
+def _own_work(
+    ctx: _Ctx, task: Task, record: TaskRecord | None, label: str, project: Mapping,
+) -> _OwnWork:
+    """Dispatch's own handoff channel and sessions for the task: not existing
+    work. A session counts as dispatch's own only when its name is the title
+    stored at spawn (or the label, for a session started before titles were
+    stored) AND it ran in the folder dispatch recorded for it. A session
+    dispatch continued for the owner never counts, and neither does one the
+    owner named the same way elsewhere."""
+    if record is None or not record.last_spawned_at:
+        return _OwnWork()
+    cap = ctx.dispatch["title_max_chars"]
+    channels = frozenset(
+        ctx.dispatch["handoff_channel"].format(
+            label=label, repo=project["repo"], gid=clean_untrusted(task.task_id, cap),
+            type=type_,
+        )
+        for type_ in ctx.dispatch["types"]
+    ) | {label, record.label or label}
+    # every title dispatch gave the task (a rename changes the next one), and
+    # the label for sessions started before titles were stored
+    titles = {name for name in (record.session_title, label, record.label) if name}
+    titles.update(store_titles(record.session_titles))
+    return _OwnWork(channels, frozenset(titles), duplicates.folder_keys(record.work_dir))
+
+
+def _existing_work(
+    ctx: _Ctx, task: Task, record: TaskRecord | None, type_: str, label: str, project: Mapping,
+) -> tuple[list, list]:
+    """(matches, continue targets) of work on the task dispatch did not start."""
+    key = duplicates.search_key(task, ctx.dispatch)
+    if key is None:
+        return [], []
+    if ctx.existing is None:
+        try:
+            ctx.existing = duplicates.scan(ctx.dispatch, now=ctx.now, env=os.environ)
+        except _FINDER_FAILURES as exc:
+            # A search that crashes must not stop the run: no matches, and say so.
+            ctx.existing = duplicates.Index()
+            ctx.report.errors.append(
+                f"existing-work search: scan failed ({type(exc).__name__}); nothing found"
+            )
+        ctx.report.errors.extend(ctx.existing.errors)
+    own_sessions = {row.name for row in _session_rows(ctx, label, record)}
+    own = _own_work(ctx, task, record, label, project)
+    matches = duplicates.find(
+        key, rows=ctx.rows, index=ctx.existing, exclude_sessions=own_sessions,
+        exclude_names=own.channels, own_titles=own.titles, own_folders=own.folders,
+        now=ctx.now,
+        max_age_days=ctx.dispatch["duplicates"]["max_age_days"],
+    )
+    if not matches or not ctx.dispatch["duplicates"]["continue_sessions"]:
+        return matches, []
+    roles = {row.name for row in ctx.rows if getattr(row, "role", None)}
+    found = duplicates.targets(
+        matches, liveness=_liveness(ctx), exclude=own_sessions | roles,
+    )
+    return matches, found
+
+
+def _session_project(project: Mapping, repo: str) -> dict:
+    """Prompt values for a session the owner started: its own repo, no dispatch
+    worktree, no fetch."""
+    return {**project, "repo": repo, "worktree": None, "fetch": False}
+
+
+def _is_wired(client: str, root: Path) -> bool:
+    """True when `root` carries the client's own bus wiring (a client `init`
+    cannot wire has none to check)."""
+    if client not in clients.wirable_clients():
+        return True
+    return clients.wiring(client).inspect(root).name is not None
+
+
+def _resume_check(
+    ctx: _Ctx, target: Any,
+) -> tuple[str | None, str | None, int | None]:
+    """(work folder, None, None) when the session may be reopened; (None,
+    problem, None) when it cannot be; (None, None, minutes) when it was active
+    too recently to be sure it is not running."""
+    if not duplicates.is_session_id(target.session_id):
+        return None, "its session id is not valid", None
+    if not (ctx.cfg["spawn"]["clients"].get(target.client) or {}).get("resume_prompt"):
+        return None, f"no resume template for {target.client}", None
+    if _liveness(ctx) is None:
+        return None, "the bus could not say whether it is still running", None
+    if target.client in ctx.liveness.keyless:
+        return None, (f"a running {target.client} session has no session id on the bus, "
+                      "so it may still be running"), None
+    try:
+        stat = os.stat(target.path)
+    except (OSError, TypeError):
+        return None, "its transcript is gone", None
+    limit = ctx.dispatch["resume_max_transcript_mb"]
+    if stat.st_size > limit * 1024 * 1024:
+        return None, f"transcript over {limit} MB", None
+    work_dir = duplicates.session_dir(
+        target.path, target.where, ctx.dispatch["duplicates"]["claude_tail_kb"] * 1024
+    )
+    if work_dir is None:
+        return None, "its working folder is unknown", None
+    if not os.path.isabs(work_dir) or not Path(work_dir).is_dir():
+        return None, "its working folder is gone", None
+    root = resolution.find_repo_root(Path(work_dir))
+    if resolution.is_opted_out(root):
+        return None, "its folder opted out of the bus", None
+    if not _is_wired(target.client, root):
+        # An unwired folder never claims the address registered for the
+        # reopened session, so the bus could not follow it.
+        return None, "its folder is not wired for the bus", None
+    idle = (ctx.now.timestamp() - stat.st_mtime) / 60
+    if idle < ctx.dispatch["duplicates"]["resume_quiet_minutes"]:
+        return None, None, int(idle)
+    return work_dir, None, None
+
+
+def _continue_resume(
+    ctx: _Ctx, task: Task, record: TaskRecord | None, type_: str, project_id: str,
+    project: Mapping, label: str, target: Any, playbook_name: str,
+) -> tuple[TaskDecision | None, str | None]:
+    work_dir, problem, active = _resume_check(ctx, target)
+    if active is not None:
+        return _decision(
+            ctx, task, type_, "resume", "skipped",
+            reason=f"existing session was active {active} minutes ago; waiting", label=label,
+        ), None
+    if problem is not None:
+        return None, problem
+    limited = None
+    if _running(ctx) >= ctx.cfg["spawn"]["max_sessions"]:
+        limited = "spawn cap reached"
+    elif ctx.spawns >= ctx.dispatch["max_spawns_per_run"]:
+        limited = "per-run limit reached"
+    if limited is not None:
+        return _decision(ctx, task, type_, "resume", "skipped", reason=limited, label=label), None
+    if _over_soft_limit(ctx, record):
+        return _hold(ctx, task, record, type_, label), None
+    try:
+        # The reopened session joins under its repo root, whatever folder inside
+        # the repo it was started in.
+        address = spawn.session_address(
+            target.client, resolution.find_repo_root(Path(work_dir)), label,
+            storage=ctx.storage,
+        )
+    except SpawnError as exc:
+        return _spawn_failed(ctx, task, record, type_, project, label, exc), None
+    # Dispatch's own session may have renamed itself since, which moves its
+    # row off the address but not off the label's window: it is the same
+    # session, so look at the rows that carry the label, not only the address.
+    if any(
+        (r.name == address or r.label == label or (r.spawned and r.tmux_window == label))
+        and (r.live or r.state in status.ACTIVE_STATES)
+        for r in ctx.rows
+    ):
+        return None, "dispatch's own session for this task is still running"
+    ref = _SessionRef(address, target.client, work_dir, target.session_id)
+    return _resume_task(
+        ctx, task, record, type_, project_id, project, label, None, None, playbook_name,
+        foreign=ref, values_project=_session_project(project, identity.parse(address).group),
+        continued=duplicates.continued_value(target, name=address, work_dir=work_dir,
+                                             at=ctx.stamp),
+    ), None
+
+
+def _continue(
+    ctx: _Ctx, task: Task, record: TaskRecord | None, type_: str, project_id: str,
+    project: Mapping, label: str, target: Any,
+) -> tuple[TaskDecision | None, str | None]:
+    """Continue the owner's session: message it while live, reopen it once
+    ended. (a decision when it acted, would act or must wait; else None and why
+    not.)"""
+    playbook_name = ctx.dispatch["duplicates"]["continue_playbook"]
+    if target.mode == duplicates.MODE_MESSAGE:
+        row = next((r for r in ctx.rows if r.name == target.name and r.live), None)
+        if row is None:
+            return None, "the session is no longer live"
+        live = _liveness(ctx)
+        if target.session_id is None:
+            # Store the session key so a later rename of the session can be followed.
+            key = next((k for k, n in (live.keys.items() if live else ()) if n == row.name), None)
+            target = replace(target, session_id=key)
+        decision = _message_live(
+            ctx, task, record, type_, project_id, project, label, row, playbook_name,
+            values_project=_session_project(project, row.group),
+            continued=duplicates.continued_value(
+                target, name=row.name, work_dir=None, at=ctx.stamp,
+                identity=live.identity_of(row.name) if live else None),
+        )
+    else:
+        decision, problem = _continue_resume(
+            ctx, task, record, type_, project_id, project, label, target, playbook_name
+        )
+        if decision is None:
+            return None, problem
+    if not ctx.dry_run and decision.result in ("messaged", "resumed"):
+        _log_existing(ctx, task, {
+            "result": "continued", "mode": target.mode, "session": decision.session,
+            "session_id": target.session_id,
+        })
+    return decision, None
+
+
+def _log_existing(ctx: _Ctx, task: Task, detail: dict) -> None:
+    ctx.store.log_event(
+        at=ctx.stamp, event=EVENT_EXISTING_WORK, actor="runner", source=task.source,
+        task_id=task.task_id, detail=detail,
+    )
+
+
+def _pick_target(record: TaskRecord | None, targets: list) -> tuple[Any | None, str | None]:
+    if not targets:
+        return None, "no session to continue"
+    info = duplicates.continued(record.continued_session if record else None)
+    current = record.session_name if record else None
+    mine = [t for t in targets if duplicates.is_continued(t, info, current)]
+    if len(mine) == 1:
+        return mine[0], None  # later follow-ups go to the session continued before
+    if len(targets) == 1:
+        return targets[0], None
+    return None, f"{len(targets)} sessions found"
+
+
+def _not_continued(
+    ctx: _Ctx, task: Task, record: TaskRecord | None, type_: str, project: Mapping,
+    label: str, matches: list, targets: list, problem: str,
+) -> TaskDecision:
+    """Nothing new is ever started here: the dispatcher is asked again, or the
+    owner is alerted once per set of matches."""
+    why = (
+        f"existing work found ({duplicates.kinds(matches)})" if matches
+        else "existing work no longer found"
+    )
+    decided_resume = record is not None and record.decision == "resume"
+    asking = _triage_active(ctx) and decided_resume
+    if ctx.dry_run:
+        if asking:
+            return _decision(ctx, task, type_, "triage", "would_delegate",
+                             reason=f"{why}; {problem}", label=label)
+        return _decision(ctx, task, type_, "spawn", "skipped",
+                         reason=f"{why}; {problem}; not started", label=label)
+    detail = {"problem": problem, "kinds": sorted({m.kind for m in matches}),
+              "count": len(matches)}
+    if asking:
+        sent = _send_candidate(ctx, task, record, type_, project, label,
+                               _mapped_project(ctx, task) is None,
+                               matches=matches, targets=targets)
+        if sent is not None:
+            _log_existing(ctx, task, {"result": "asked", **detail})
+            return replace(sent, reason=f"{why}; {problem}; the dispatcher was asked again")
+    if decided_resume:
+        # A decision that cannot be carried out must not stay stored.
+        ctx.store.update(task.source, task.task_id, **_REOPEN)
+    if matches and not duplicates.all_shown(matches, record.existing_work_alerted):
+        _alert_existing(ctx, task, label, matches, detail)
+    return _decision(ctx, task, type_, "spawn", "skipped",
+                     reason=f"{why}; {problem}; not started", label=label)
+
+
+def _alert_existing(
+    ctx: _Ctx, task: Task, label: str, matches: list, detail: dict,
+) -> None:
+    """The owner's alert, once per set of matches. An undelivered alert is
+    retried next run, like `_hold`."""
+    cap = ctx.dispatch["title_max_chars"]
+    first = matches[0]
+    more = f" (+{len(matches) - 1} more)" if len(matches) > 1 else ""
+    title = f"{first.kind} {clean_text(first.name, cap)}{more}: {task.title}"
+    wanted = "existing_work" in ctx.dispatch["notify_on"]
+    if wanted and not _notify(ctx, Notification(label, "existing work found", title, task.url)):
+        return
+    ctx.store.update(task.source, task.task_id,
+                     existing_work_alerted=duplicates.fingerprint(matches))
+    _log_existing(ctx, task, {"result": "blocked", **detail})
+
+
+def _existing_work_gate(
+    ctx: _Ctx, task: Task, record: TaskRecord | None, type_: str, project_id: str,
+    project: Mapping, label: str,
+) -> TaskDecision | None:
+    """None: no existing work stands in the way, start the new session. Else the
+    decision that continues the owner's session, asks, or alerts; nothing new is
+    started."""
+    matches, targets = _existing_work(ctx, task, record, type_, label, project)
+    if not matches:
+        return None
+    seen = duplicates.all_shown(matches, record.existing_work_shown if record else None)
+    if record is not None and record.decision == "start" and seen:
+        return None  # the dispatcher saw the matches and chose fresh work
+    why = f"existing work found ({duplicates.kinds(matches)})"
+    if _triage_active(ctx) and not seen:
+        if ctx.dry_run:
+            return _decision(ctx, task, type_, "triage", "would_delegate", reason=why,
+                             label=label)
+        sent = _send_candidate(ctx, task, record, type_, project, label,
+                               _mapped_project(ctx, task) is None,
+                               matches=matches, targets=targets)
+        if sent is not None:
+            _log_existing(ctx, task, {
+                "result": "asked", "kinds": sorted({m.kind for m in matches}),
+                "count": len(matches),
+            })
+            return replace(sent, reason=f"{why}; the dispatcher was asked")
+    target, problem = _pick_target(record, targets)
+    if target is not None:
+        decision, problem = _continue(ctx, task, record, type_, project_id, project, label,
+                                      target)
+        if decision is not None:
+            return decision
+    return _not_continued(ctx, task, record, type_, project, label, matches, targets, problem)
+
+
+def _continue_named(
+    ctx: _Ctx, task: Task, record: TaskRecord, type_: str, project_id: str,
+    project: Mapping, label: str,
+) -> TaskDecision:
+    """A dispatcher `resume` decision that names one of the shown sessions."""
+    matches, targets = _existing_work(ctx, task, record, type_, label, project)
+    target = next((t for t in targets if record.decision_session in t.keys), None)
+    problem = "the named session is no longer found"
+    if target is not None:
+        decision, problem = _continue(ctx, task, record, type_, project_id, project, label,
+                                      target)
+        if decision is not None:
+            return decision
+    return _not_continued(ctx, task, record, type_, project, label, matches, targets, problem)
+
+
 def _spawn_task(
     ctx: _Ctx, task: Task, record: TaskRecord, type_: str, project_id: str, project: Mapping,
 ) -> TaskDecision:
     label, failure = _label_for(ctx, task, type_)
     if failure is not None:
         return _decision(ctx, task, type_, "spawn", "failed", reason=failure, label=label)
+    if record is not None and record.decision == "resume" and record.decision_session:
+        # The dispatcher named which session to continue.
+        return _continue_named(ctx, task, record, type_, project_id, project, label)
+    if record is not None and _follow(ctx, record)[0] == FOLLOW_UNKNOWN:
+        return _decision(ctx, task, type_, "spawn", "skipped", label=label,
+                         reason="the continued session cannot be told from its identity "
+                                "(live sessions unreadable); will retry")
     resume_playbook = settings.resume_playbook(ctx.dispatch, type_)
     rows = _session_rows(ctx, label, record)
     if record is not None and record.decision == "start":
@@ -976,16 +1454,24 @@ def _spawn_task(
             ctx.store.update(task.source, task.task_id, **_REOPEN)
             reason = "session active; start decision reopened, decide again (resume messages it)"
         return _decision(ctx, task, type_, "spawn", "skipped", reason=reason, label=label)
+    will_try_resume = bool(resume_playbook and record is not None and record.session_name)
+    if not will_try_resume:
+        blocked = _existing_work_gate(ctx, task, record, type_, project_id, project, label)
+        if blocked is not None:
+            return blocked
     if _over_soft_limit(ctx, record):
         return _hold(ctx, task, record, type_, label)
     new_reason = None
-    if resume_playbook and record.session_name:
+    if will_try_resume:
         prior = find_row(ctx.rows, record) or (_latest(rows) if rows else None)
         found, why = _resumable(ctx, record, prior, project, label)
         if found is not None:
             return _resume_task(ctx, task, record, type_, project_id, project, label,
                                 prior, found, resume_playbook)
         new_reason = f"new session: {why}"
+        blocked = _existing_work_gate(ctx, task, record, type_, project_id, project, label)
+        if blocked is not None:
+            return blocked
     route, answer = _route(ctx, task, record, type_, project_id, project)
     project = {
         **project, "client": route.client, "model": route.model,
@@ -1004,8 +1490,9 @@ def _spawn_task(
                              reason=new_reason, label=label)
         prompt = playbook.write_prompt(
             text, label=label, prompts_dir=settings.prompts_dir(ctx.dispatch))
+        title = _title_for(ctx, task, type_, label)
         result = ctx.spawn_fn(
-            _request(project, label, prompt),
+            _request(project, label, prompt, title),
             storage=ctx.storage, cfg=ctx.cfg, run=ctx.run, now=ctx.now,
         )
     except SpawnError as exc:
@@ -1016,7 +1503,8 @@ def _spawn_task(
     except _SPAWN_FAILURES as exc:
         return _spawn_failed(ctx, task, record, type_, project, label, exc)
     return _spawned(ctx, task, record, type_, project, label, result, reason=new_reason,
-                    start_commit=values["head_sha"], routed=(type_, route, answer))
+                    start_commit=values["head_sha"], routed=(type_, route, answer),
+                    session_title=title)
 
 
 def _route(
@@ -1096,12 +1584,14 @@ def _latest(rows: Sequence[Any]) -> Any:
 def _message_live(
     ctx: _Ctx, task: Task, record: TaskRecord, type_: str, project_id: str,
     project: Mapping, label: str, row: Any, playbook_name: str,
+    *, values_project: Mapping | None = None, continued: str | None = None,
 ) -> TaskDecision:
     """A live session gets the follow-up through the bus. It counts against no
     limit: nothing is started."""
     try:
         text = playbook.render(
-            playbook_name, _values(ctx, task, type_, label, project_id, project),
+            playbook_name,
+            _values(ctx, task, type_, label, project_id, values_project or project),
             templates_dir=ctx.dispatch["templates_dir"],
         )
     except PlaybookError as exc:
@@ -1119,14 +1609,28 @@ def _message_live(
     # The marker state differs from every reported state; _transition holds
     # back until the session reports a state after handled_at, so that report
     # notifies even when it equals the one notified before.
+    extra: dict[str, Any] = {}
+    if continued is not None:
+        extra.update(continued_session=continued, existing_work_alerted=None)
     ctx.store.update(
         task.source, task.task_id, type=type_, handled_types=_with_type(record, type_),
         repo=project["repo"], label=label, session_name=row.name,
         handled_at=ctx.stamp, last_comment_handled_at=task.newest_comment_at,
-        outcome=OUTCOME_SPAWNED, last_notified_state="messaged", **_CLEAR_TRIAGE,
+        outcome=OUTCOME_SPAWNED, last_notified_state="messaged", **_CLEAR_TRIAGE, **extra,
     )
     _executed(ctx, task, record, "messaged", row.name)
     return _decision(ctx, task, type_, "message", "messaged", label=label, session=row.name)
+
+
+def _session_dirs(record: TaskRecord, row: Any | None) -> tuple[str | None, str | None]:
+    """(work folder, clone) a record's session lives in: the owner's folder for
+    a session dispatch continued by reopening it (the record's own paths stay
+    dispatch's worktree, for cleanup), else the record's, else the row's."""
+    info = duplicates.continued(record.continued_session)
+    if info and info.get("mode") == duplicates.MODE_RESUME and info.get("work_dir"):
+        return info["work_dir"], info["work_dir"]
+    return (record.work_dir or (row.work_dir if row else None),
+            record.clone_path or (row.repo_path if row else None))
 
 
 def _resumable(
@@ -1136,13 +1640,12 @@ def _resumable(
     client = record.client or project["client"]
     if not (ctx.cfg["spawn"]["clients"].get(client) or {}).get("resume_prompt"):
         return None, f"no resume template for {client}"
-    work_dir = record.work_dir or (row.work_dir if row else None)
-    clone = record.clone_path or (row.repo_path if row else None)
+    work_dir, clone = _session_dirs(record, row)
     if not work_dir or not clone or not Path(work_dir).is_dir():
         return None, "its working folder is gone"
     found = ctx.find_session(
         client, cfg=ctx.cfg, clone=Path(clone), work_dir=Path(work_dir),
-        label=record.label or label,
+        label=record.label or label, title=record.session_title,
     )
     if found is None:
         return None, "no resumable session"
@@ -1152,17 +1655,52 @@ def _resumable(
     return found, ""
 
 
+@dataclass(frozen=True)
+class _SessionRef:
+    """Where a resume goes when the session is not the record's own."""
+
+    address: str
+    client: str
+    work_dir: str
+    session_id: str
+
+
+def _resume_request(
+    record: TaskRecord, project: Mapping, label: str, row: Any | None,
+    found: ResumableSession | None, foreign: _SessionRef | None, prompt: Path,
+    title: str | None = None,
+) -> spawn.ResumeRequest:
+    if foreign is not None:
+        # The session's own folder for both paths: equal paths also keep the
+        # worktree cleanup away from a folder the owner created.
+        folder = Path(foreign.work_dir)
+        return spawn.ResumeRequest(
+            address=foreign.address, client=foreign.client, label=label, work_dir=folder,
+            repo_path=folder, prompt_file=prompt, session_id=foreign.session_id,
+            model=None, remote=project["remote"],
+        )  # the owner's session keeps its own title
+    work_dir, clone = _session_dirs(record, row)
+    return spawn.ResumeRequest(
+        address=row.name if row else record.session_name,
+        client=record.client or project["client"], label=label,
+        work_dir=Path(work_dir), repo_path=Path(clone), prompt_file=prompt,
+        session_id=found.session_id,
+        model=record.model if record.client else project["model"],
+        remote=project["remote"], title=title,
+    )
+
+
 def _resume_task(
     ctx: _Ctx, task: Task, record: TaskRecord, type_: str, project_id: str,
-    project: Mapping, label: str, row: Any | None, found: ResumableSession,
-    playbook_name: str,
+    project: Mapping, label: str, row: Any | None, found: ResumableSession | None,
+    playbook_name: str, *, foreign: _SessionRef | None = None,
+    values_project: Mapping | None = None, continued: str | None = None,
 ) -> TaskDecision:
-    address = row.name if row else record.session_name
-    work_dir = record.work_dir or row.work_dir
-    clone = record.clone_path or row.repo_path
+    address = foreign.address if foreign else (row.name if row else record.session_name)
     try:
         text = playbook.render(
-            playbook_name, _values(ctx, task, type_, label, project_id, project),
+            playbook_name,
+            _values(ctx, task, type_, label, project_id, values_project or project),
             templates_dir=ctx.dispatch["templates_dir"],
         )
         if ctx.dry_run:
@@ -1171,14 +1709,12 @@ def _resume_task(
                              label=label, session=address)
         prompt = playbook.write_prompt(
             text, label=label, prompts_dir=settings.prompts_dir(ctx.dispatch))
+        # The title stored at spawn stays the session's name, whatever the task
+        # is called now; a session started before titles were stored gets one.
+        title = None if foreign else (
+            record.session_title or _title_for(ctx, task, type_, label))
         result = ctx.resume_fn(
-            spawn.ResumeRequest(
-                address=address, client=record.client or project["client"], label=label,
-                work_dir=Path(work_dir), repo_path=Path(clone), prompt_file=prompt,
-                session_id=found.session_id,
-                model=record.model if record.client else project["model"],
-                remote=project["remote"],
-            ),
+            _resume_request(record, project, label, row, found, foreign, prompt, title=title),
             storage=ctx.storage, cfg=ctx.cfg, run=ctx.run, now=ctx.now,
         )
     except SpawnError as exc:
@@ -1189,7 +1725,24 @@ def _resume_task(
     except _SPAWN_FAILURES as exc:
         return _spawn_failed(ctx, task, record, type_, project, label, exc)
     return _spawned(ctx, task, record, type_, project, label, result,
-                    action="resume", decision_result="resumed")
+                    action="resume", decision_result="resumed", continued=continued,
+                    session_title=title)
+
+
+def store_titles(stored: str | None) -> list[str]:
+    """The titles dispatch gave a task's sessions, oldest first."""
+    try:
+        value = json.loads(stored) if stored else []
+    except ValueError:
+        return []
+    return [t for t in value if isinstance(t, str)] if isinstance(value, list) else []
+
+
+def _add_title(record: TaskRecord, title: str | None) -> str | None:
+    titles = store_titles(record.session_titles)
+    if title and title not in titles:
+        titles.append(title)
+    return json.dumps(titles) if titles else None
 
 
 def _spawned(
@@ -1197,9 +1750,17 @@ def _spawned(
     label: str, result: Any, *, reason: str | None = None, action: str = "spawn",
     decision_result: str = "spawned", start_commit: str | None = None,
     routed: tuple[str, routing.Route, decision_model.ShadowAnswer | None] | None = None,
+    continued: str | None = None, session_title: str | None = None,
 ) -> TaskDecision:
     session = result.name
     extra: dict[str, Any] = {}
+    if continued is None:
+        # The owner's folder and session name (a continued session) are never
+        # recorded as dispatch's own, so cleanup and the existing-work check
+        # keep reaching only what dispatch made.
+        extra.update(work_dir=result.work_dir, clone_path=result.repo_path,
+                     worktree_removed_at=None, session_title=session_title,
+                     session_titles=_add_title(record, session_title))
     if action == "spawn":  # a resume keeps the folder, so keeps its start commit
         extra["start_commit"] = start_commit if start_commit != UNKNOWN else None
         extra["client"], extra["model"] = project["client"], project["model"]
@@ -1209,8 +1770,8 @@ def _spawned(
         last_spawned_at=ctx.stamp, handled_at=ctx.stamp,
         last_comment_handled_at=task.newest_comment_at,
         outcome=OUTCOME_SPAWNED, last_notified_state="starting",
-        work_dir=result.work_dir, clone_path=result.repo_path,
-        worktree_removed_at=None, held_at=None, approved_at=None, **_CLEAR_TRIAGE, **extra,
+        held_at=None, approved_at=None,
+        continued_session=continued, existing_work_alerted=None, **_CLEAR_TRIAGE, **extra,
     )
     _executed(ctx, task, record, decision_result, session)
     if action == "spawn" and routed is not None:
@@ -1299,6 +1860,7 @@ def run(
     env: Mapping[str, str] | None = None,
     http_send: Callable[..., Any] | None = None,
     scanner_fn: Callable[..., Any] | None = None,
+    live_sessions: Callable[[], Sequence[Any]] | None = None,
 ) -> RunReport:
     now = now or datetime.now(timezone.utc)
     local = now.astimezone(tz)
@@ -1312,6 +1874,7 @@ def run(
         find_session=find_session, send=send or storage.send_message, rows=[],
         report=RunReport(dry_run=dry_run), available=available, http_post=http_post,
         quota=quota, force=force, local=local,
+        live_sessions=live_sessions or (lambda: SessionRegistry(storage).live()),
     )
     pctx = messages.PassCtx(
         cfg=cfg, dispatch=d, storage=storage, store=store, notifiers=notifiers, now=now,
@@ -1393,6 +1956,11 @@ def _execute(
         _transitions(ctx)
         _cleanup(ctx)
         _fetch_all(ctx, sources, ctx.local.date())
+        # After triage: mail sent in this pass is too young to count, and a dispatcher
+        # woken now reads all of this pass's candidates in one go. Inside tasks_due
+        # because the nudge follows dispatcher.keep_alive (working hours or forced;
+        # a dry run returns at once).
+        _nudge_dispatcher(ctx)
     if ctx.dispatch["window_cleanup"]["enabled"]:
         _close_windows(ctx, collect)
     return queued

@@ -40,6 +40,13 @@ agent-bus status
   argument, so a file whose first character is `-` (a list item, `---` front
   matter) is refused with exit 2: start it with text, a space or a blank
   line.
+- **Title.** Command templates may use `{title}` for the name the client
+  shows for the session (the default Claude Code template passes it to `-n`
+  and `--remote-control`). `{title}` is the label unless the caller gives a
+  longer title (dispatch does, see `dispatch.session_title`), so `agent-bus
+  spawn`, the dispatcher session and old configs behave as before, and a
+  template written with `{name}` is unchanged. `agent-bus spawn` has no
+  `--title` option.
 - **tmux** is needed for this command only; it is not a dependency of the
   package, and `status` never uses it. Without tmux, spawn exits 1, writes
   nothing to the bus and prints the `cd <dir> && <command>` line to run by
@@ -180,11 +187,12 @@ process or session id) keeps the state it reported, `done` included; the
 `name`, `group`, `client`, `label`, `state`, `reported_state`, `state_at`,
 `live`, `spawned`, `last_seen`, `topic`, `pending_count`, `repo_path`,
 `repo_id`, `work_dir`, `tmux_session`, `tmux_window`, `model`, `remote`,
-`links`, `role` and `resume`.
+`links`, `role`, `session_title` and `resume`.
 
 Under a spawned session that is no longer live, `agent-bus status` prints
-the line that reopens it (`resume: cd <folder> && claude --resume <label>`,
-from the client's `spawn.clients.<client>.resume`), the same one `dispatch
+the line that reopens it (`resume: cd <folder> && claude --resume <title>`,
+where `<title>` is the session title stored with the spawn record, the label
+when none was stored; from the client's `spawn.clients.<client>.resume`), the same one `dispatch
 status` prints; `--json` carries it as `resume` (`null` for a live session or
 a client without a `resume` template). It stays there after a window was
 closed by the cleanup below.

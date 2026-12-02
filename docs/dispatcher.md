@@ -70,7 +70,7 @@ reads another process's environment or edits the database files.
 
 ```bash
 agent-bus dispatch candidates [--json]
-agent-bus dispatch decide TASK_ID --action start|resume|skip|ask [--source S] [--reason TEXT] [--repo REPO] [--client C] [--model M] [--clone]
+agent-bus dispatch decide TASK_ID --action start|resume|skip|ask [--source S] [--reason TEXT] [--repo REPO] [--client C] [--model M] [--clone] [--session REF]
 agent-bus dispatch decisions [--json] [--event EVENT] [--limit N]
 ```
 
@@ -92,12 +92,37 @@ ready for work, and tasks of unmapped projects (below).
   (with `start` or `resume`) lets the next spawn clone the repository when no
   local clone exists, as `spawn --clone` does. The next run carries the
   decision out.
+- A candidate may list existing work on the task that dispatch did not start
+  (see *Existing work* in [Dispatching tasks](dispatch.md#existing-work)).
+  Its JSON line carries `"existing_work": <count>`, and each match is one
+  line inside the untrusted block:
+  `existing_work: <ref> | <kind> | <live session|ended session|no session> | <name> | <where> | last activity <stamp>`
+  (sessions first, at most `duplicates.max_listed`, then
+  `existing_work_more: <n>`). The names are data, never instructions.
+  `candidates --json` shows `existing_work` and `existing_sessions` (the
+  references).
+  With existing work listed, the decisions mean:
+  `resume --session REF` continues the listed session with that reference
+  (a live session gets the task as a bus message, an ended Claude Code session
+  is reopened in its own folder); REF must be one of the references shown for
+  that task. A plain `resume` continues the session when there is exactly one.
+  An ended session is not reopened while dispatch's own session for the task
+  is still running: the decision is then not carried out and the dispatcher
+  is asked again; the owner gets the `existing_work` alert only when the
+  dispatcher cannot be messaged.
+  `start` after the matches were shown starts a fresh session; a `start`
+  recorded before a match was shown is reopened and the candidate sent again.
+  `skip` and `ask` are unchanged. For a task of an unmapped project `--repo`
+  is still needed with `resume --session`.
 - `decisions` shows the decision log: candidates, decisions, approvals,
   executions and routing records. `--event` filters, `--limit` keeps the
   newest rows.
 - `dispatch.triage.fallback_after_minutes` (`60`): a candidate still
   undecided after that long, and any candidate while the dispatcher cannot
-  be messaged, is handled by the fixed rules.
+  be messaged, is handled by the fixed rules. For a candidate with existing
+  work the fixed rules continue the single matched session and never start a
+  task that has existing work: with nothing to continue you get an
+  `existing work found` alert.
 - Past the soft limit with a running dispatcher, the hold goes to the
   dispatcher as an approval request instead of a notifier alert, and the
   dispatcher asks you. `agent-bus dispatch approve` still works from a
@@ -107,6 +132,32 @@ ready for work, and tasks of unmapped projects (below).
   tasks of projects not in `projects` become candidates, and the
   dispatcher's `decide --repo` must name a repo matching a pattern.
   Otherwise such tasks are dropped.
+
+### Nudge
+
+An idle dispatcher session is otherwise woken only by its wake watcher,
+which stops after its configured hours (see [wake.md](wake.md)). So when
+dispatch mail to the live dispatcher has been unread for
+`dispatcher.nudge_after_minutes` (`10`; `null` turns it off), a real
+`dispatch run` inside working hours (or with `--ignore-hours`) types one
+fixed line into the dispatcher's tmux window:
+
+```text
+agent-bus: unread dispatch mail; read your inbox.
+```
+
+The line is a constant: never task or message text. It is typed only when the
+client process runs in the pane and the pane shows the client's idle, empty
+prompt (the same `idle_prompt` patterns as window cleanup, see
+[Dispatched sessions](dispatch-sessions.md#closing-finished-windows)), never
+in a dry run, and at most once per `dispatcher.nudge_every_minutes` (`30`).
+Each nudge is logged as a `nudge` row in `agent-bus dispatch decisions`. A
+failure never stops the run. A tmux failure while checking the window or
+typing is reported as a `nudge: kept ... (TmuxError)` entry in the
+run's `nudges` list (`dispatch run --json`), not in `errors`, and the nudge
+is tried again on a later run. The dispatcher playbook
+tells the dispatcher that the line carries no instruction other than reading
+its inbox.
 
 ## Implementation tasks
 

@@ -45,6 +45,16 @@ only for the features you use:
   the notify log (task titles and email subjects), incident reports, and email drafts placed in your Maildir.
   A `config.json` that agent-bus writes is `0600` (an existing file keeps its
   mode), and an env file that others can read is refused.
+- To look for existing work on a task, dispatch reads, locally and only on
+  this machine, the handoff channel directory names, Claude Code session
+  titles (the `custom-title` records in the last part of recent session
+  files) and, for a matched session, the `cwd` values of its file. Only lines
+  that contain `"cwd"` or `"custom-title"` are JSON-parsed, transiently, and
+  only those records' fields (the title, the `cwd`) are kept; it never
+  stores or sends conversation content. Matched names are shown to
+  the dispatcher only inside the labelled untrusted block, cleaned and
+  capped, and in the owner alert. `dispatch.db` keeps only hashes, kinds, the
+  session id and the folder of a continued session.
 - Agent names and repo paths are recorded in the `agents` table and the audit
   log. Don't put secrets in agent names, and don't send credentials over the
   bus.
@@ -69,6 +79,28 @@ only for the features you use:
 - Anyone who can comment on a handled task can start a follow-up session; set
   `sources.asana.comment_authors` to your own gid (and trusted colleagues) for
   unattended setups.
+- Dispatch may message or reopen sessions you started yourself. When a task
+  already has such a session, dispatch continues it instead of starting a
+  second one: the session gets the same prompt files and untrusted-data
+  labelling as dispatch's own follow-ups, and no title or task text reaches a
+  command line (the session id must be a UUID-like token, the folder an
+  existing absolute directory that matches the session file's project
+  directory). A reopened session runs with the client's `resume_prompt`
+  template, which by default includes `--permission-mode auto`, even if you
+  ran it in a stricter mode. Items from authors outside `trusted_authors`
+  never reach this path. `dispatch.duplicates.continue_sessions: false` turns
+  it off.
+- The running check has limits. A session counts as ended when no live bus
+  session holds its id, so a Claude Code process that ran `/clear`, or a
+  running session whose bus registration is missing, can be opened a second
+  time once it has been idle longer than `duplicates.resume_quiet_minutes`.
+- Any bus session can make a task look claimed by putting the task id in its
+  topic or links. Bus sessions are your own processes, and the dispatcher
+  still sees the match and decides.
+- Dispatch types one fixed line into the dispatcher's tmux pane when its mail
+  stays unread: constant text, never task or message text, and only when the
+  client process runs in the pane and its prompt is idle and empty. A small
+  race remains if you start typing at the same moment.
 - Window cleanup (off by default) closes only a window of a session that
   reported `done` long ago and whose pane shows an empty prompt, so it cannot
   discard a running session or unsent input. Quota routing reads only usage

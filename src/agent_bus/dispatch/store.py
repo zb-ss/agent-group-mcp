@@ -85,6 +85,24 @@ _M2_COLUMNS = (
 )
 # Milestone 3: the clone choice the dispatcher made for a task.
 _M3_COLUMNS = ("decision_clone",)
+# Existing work: `existing_work_shown` is a JSON list of {"key", "kind", "session"}
+# objects for the matches listed in the task's current candidate message (hashes
+# and kinds only, never names); `existing_work_alerted` is the JSON list of match
+# hashes the owner was last alerted about; `decision_session` is the match
+# reference a dispatcher `resume` decision named; `continued_session` is a JSON
+# object describing the session the owner started that dispatch continued for
+# this task (mode, bus name, client, session id, folder, time); `session_title`
+# is the exact title dispatch gave its own session at spawn (NULL: started before
+# titles were stored, so the label named it); `session_titles` is the JSON list
+# of every title dispatch gave the task's own sessions (a rename changes the next).
+_M4_COLUMNS = (
+    "session_title",
+    "session_titles",
+    "existing_work_shown",
+    "existing_work_alerted",
+    "decision_session",
+    "continued_session",
+)
 TRIAGE_FIELDS = (
     "candidate_type",
     "candidate_at",
@@ -95,6 +113,8 @@ TRIAGE_FIELDS = (
     "decision_client",
     "decision_model",
     "decision_clone",
+    "existing_work_shown",
+    "decision_session",
 )
 EVENT_CANDIDATE = "candidate"
 EVENT_DECIDE = "decide"
@@ -107,6 +127,8 @@ EVENT_DRAFT = "draft"
 EVENT_SEND = "send"
 EVENT_INCIDENT = "incident"
 EVENT_WINDOW_CLOSED = "window_closed"
+EVENT_NUDGE = "nudge"
+EVENT_EXISTING_WORK = "existing_work"
 
 DRAFT_PENDING = "pending"
 DRAFT_SENDING = "sending"
@@ -266,6 +288,11 @@ def _add_item_titles(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "message_items", "author", "TEXT")
 
 
+def _add_existing_work(conn: sqlite3.Connection) -> None:
+    for column in _M4_COLUMNS:
+        _add_column_if_missing(conn, "tasks", column, "TEXT")
+
+
 MIGRATIONS = (
     Migration(1, "tasks table", _create_tasks),
     Migration(2, "worktree, hold and approval columns", _add_m1_columns),
@@ -274,6 +301,7 @@ MIGRATIONS = (
     Migration(5, "message sources, drafts and incidents", _add_m3),
     Migration(6, "incident spawn attempt time", _add_spawn_attempts),
     Migration(7, "message item subject and sender", _add_item_titles),
+    Migration(8, "existing work, named and continued session", _add_existing_work),
 )
 # The step that adds the triage columns and the decision log.
 TRIAGE_STEP = next(m.step for m in MIGRATIONS if m.apply is _add_m2)
@@ -309,6 +337,7 @@ _UPDATABLE = frozenset(
         "start_commit",
         *_M2_COLUMNS,
         *_M3_COLUMNS,
+        *_M4_COLUMNS,
     }
 )
 
@@ -386,6 +415,12 @@ class TaskRecord:
     decision_client: str | None = None
     decision_model: str | None = None
     decision_clone: str | None = None
+    existing_work_shown: str | None = None
+    existing_work_alerted: str | None = None
+    decision_session: str | None = None
+    continued_session: str | None = None
+    session_title: str | None = None
+    session_titles: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -1720,3 +1720,29 @@ def test_untrusted_author_never_reaches_spawn(tmp_path, storage, triage_on, hint
     _with_dispatcher(h)
     h.go()
     assert h.spawn.requests == [] and h.send.calls == []
+
+
+# ------------------ 12. existing work and untrusted authors -------------------
+
+
+def test_untrusted_author_never_causes_a_message_or_a_resume(tmp_path, storage):
+    task = dataclasses.replace(_task(), spawn_allowed=False)
+    h = Harness(tmp_path, storage, [task])
+    title = f"asana-{GID}-report-export"
+    h.rows = [dataclasses.replace(_row(f"repo-b/claude-{title}", "working", live=True),
+                                  spawned=False)]
+    work = tmp_path / "repo-b"
+    work.mkdir()
+    real = str(work.resolve())
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", real)
+    folder.mkdir(parents=True)
+    transcript = folder / "00000000-0000-4000-8000-000000000001.jsonl"
+    transcript.write_text(
+        json.dumps({"cwd": real, "type": "user"}) + "\n"
+        + json.dumps({"type": "custom-title", "customTitle": title}) + "\n",
+        encoding="utf-8",
+    )
+    stamp = (NOW - timedelta(hours=1)).timestamp()
+    os.utime(transcript, (stamp, stamp))
+    h.go(live_sessions=lambda: [])
+    assert h.send.calls == [] and h.spawn.requests == []

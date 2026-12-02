@@ -5,6 +5,7 @@ import pytest
 from agent_bus import config, identity
 from agent_bus.dispatch.classify import (
     build_label,
+    build_title,
     classify,
     has_new_comment,
     slug,
@@ -186,3 +187,45 @@ def test_task_without_a_hint_is_unchanged():
     task = Task("asana", GID, "t", "u", None, None, None, ())
     assert run(task) == "ignore"
     assert run(task, make_record()) == "ignore"
+
+
+TITLE = DISPATCH["session_title"]
+
+
+def _title(task=None, **cfg):
+    return build_title(task or make_task(), "refinement", "t12345678-fix-login-p",
+                       {**TITLE, **cfg}, LABEL)
+
+
+def test_title_uses_the_full_task_title():
+    task = make_task(title="Report export for the finance team")
+    assert _title(task) == "asana-1000000012345678-report-export-for-the-finance-team"
+
+
+def test_title_is_cut_at_a_dash_boundary():
+    title = _title(make_task(title="word " * 40), max_chars=40)
+    assert len(title) <= 40 and not title.endswith("-")
+    assert title.startswith("asana-1000000012345678-word")
+    assert title.endswith("-word") and "wor-" not in title
+
+
+def test_title_cut_without_a_dash_is_a_plain_cut():
+    title = _title(make_task(title="x" * 300), max_chars=30, template="{slug}")
+    assert len(title) == 30
+
+
+def test_title_odd_characters_are_normalised():
+    title = _title(make_task(title="$(echo hi); `id` | A&b > c"))
+    assert set(title) <= set("abcdefghijklmnopqrstuvwxyz0123456789-")
+    assert "--" not in title and not title.startswith("-")
+
+
+@pytest.mark.parametrize("text", ["", "   ", "日本語のタイトル"])
+def test_title_without_usable_text_falls_back_to_the_label(text):
+    assert _title(make_task(title=text)) == "t12345678-fix-login-p"
+
+
+def test_title_template_placeholders():
+    cfg = {"template": "{type}-{gid_suffix}-{label}-{slug}", "max_chars": 200}
+    title = build_title(make_task(title="Hi"), "refinement", "lbl", cfg, LABEL)
+    assert title == "refinement-12345678-lbl-hi"

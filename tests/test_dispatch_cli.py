@@ -949,3 +949,61 @@ def test_messages_json_nests_untrusted_and_keeps_utc(capsys):
     row = json.loads(capsys.readouterr().out)[0]
     assert row["untrusted"] == {"author": "ops@example.com", "title": "Server down: web-1"}
     assert row["seen_at"] == "2030-01-07T10:30:00.000000Z"
+
+
+_SHOWN = '[{"key": "aa11", "kind": "claude_title", "session": true}]'
+
+
+def test_decide_resume_names_a_shown_session(capsys, monkeypatch):
+    _as_dispatcher(monkeypatch)
+    store = _candidate(existing_work_shown=_SHOWN)
+    assert cli.main(["dispatch", "decide", GID, "--action", "resume", "--session", "aa11"]) == 0
+    capsys.readouterr()
+    assert store.get("asana", GID).decision_session == "aa11"
+
+
+def test_decide_resume_refuses_an_unknown_session(capsys, monkeypatch):
+    _as_dispatcher(monkeypatch)
+    store = _candidate(existing_work_shown=_SHOWN)
+    assert cli.main(["dispatch", "decide", GID, "--action", "resume", "--session", "zz99"]) == 1
+    assert "existing_sessions" in capsys.readouterr().err
+    assert store.get("asana", GID).decision is None
+
+
+_CONTINUED = {
+    "mode": "resume", "name": "repo-b/claude-t00000001-report-export", "client": "claude",
+    "session_id": "00000000-0000-4000-8000-000000000001",
+    "work_dir": "/home/user/projects/repo-b", "at": "2030-01-07T10:00:00.000000Z",
+}
+
+
+def test_status_shows_the_continued_session(capsys):
+    store = DispatchStore()
+    store.observe(_task(), project_id=PROJECT, now="2030-01-07T10:00:00.000000Z")
+    store.update("asana", GID, session_name=_CONTINUED["name"],
+                 continued_session=json.dumps(_CONTINUED))
+    assert cli.main(["dispatch", "status"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "continued: repo-b/claude-t00000001-report-export (resume, session "
+        "00000000-0000-4000-8000-000000000001) in /home/user/projects/repo-b"
+    ) in out
+    assert "resume:" not in out
+    assert cli.main(["dispatch", "status", "--json"]) == 0
+    (row,) = json.loads(capsys.readouterr().out)
+    assert row["continued"]["session_id"] == _CONTINUED["session_id"]
+    assert row["resume"] is None
+
+
+def test_run_prints_nudge_lines(capsys, monkeypatch):
+    _enable_asana()
+    report = runner.RunReport(nudges=[
+        {"session": "repo-a/claude-1", "window": "1", "result": "nudged"},
+        {"session": "repo-a/claude-1", "window": "1", "result": "kept", "reason": "pane busy"},
+    ])
+    monkeypatch.setattr(runner, "build_sources", lambda d, env, **k: [FakeSource()])
+    monkeypatch.setattr(runner, "run", lambda **k: report)
+    assert cli.main(["dispatch", "run"]) == 0
+    out = capsys.readouterr().out
+    assert "nudge: nudged repo-a/claude-1\n" in out
+    assert "nudge: kept repo-a/claude-1 (pane busy)" in out

@@ -273,3 +273,22 @@ def test_registry_finds_sessions_for_claude_only(tmp_path):
     path = _transcript(tmp_path / "aaa.jsonl", "fix-login")
     assert clients.find_session("claude", [path], label="fix-login").session_id == "aaa"
     assert clients.find_session("codex", [path], label="fix-login") is None
+
+
+def test_find_session_matches_the_title_or_the_label(tmp_path):
+    long = _transcript(tmp_path / "aaa.jsonl", "asana-1-report-export")
+    short = _transcript(tmp_path / "bbb.jsonl", "t0000101-fix")
+    _age(long, 1)
+    _age(short, 2)
+    found = claude.find_session([long, short], label="t0000101-fix", title="asana-1-report-export")
+    assert found.session_id == "bbb"  # the newest of the two names
+    assert claude.find_session([long], label="t0000101-fix") is None
+    assert claude.find_session(
+        [long], label="t0000101-fix", title="asana-1-report-export"
+    ).session_id == "aaa"
+
+
+def test_find_session_survives_a_deeply_nested_title_line(tmp_path):
+    nested = '{"type": "custom-title", "customTitle": ' + "[" * 100000 + "]" * 100000 + "}"
+    path = _transcript(tmp_path / "aaa.jsonl", "fix-login", extra=(nested,))
+    assert claude.find_session([path], label="fix-login").session_id == "aaa"

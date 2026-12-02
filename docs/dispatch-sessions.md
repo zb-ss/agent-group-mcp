@@ -9,10 +9,13 @@ State lives in `dispatch.db` beside the bus database (it follows
 `dispatch status` lists every known task with its type, outcome, session
 address and that session's current state. A session that renamed itself is
 shown under its new name. Below a spawned session it prints the command that
-reopens it (`resume: cd <folder> && claude --resume <label>`, from the
-client's `spawn.clients.<client>.resume`); `--json` gives the same as
+reopens it (`resume: cd <folder> && claude --resume <title>`, from the
+client's `spawn.clients.<client>.resume`; `<title>` is the session title
+dispatch stored when it started the session, the label for a session
+started before titles were stored); `--json` gives the same as
 `resume`, and `current_session` for the current name. Follow-ups reuse the
-label, so Claude Code may show a picker filtered to that name.
+label as the bus address and window name and the stored title as the
+Claude Code session name.
 
 - An Asana task is only seen while it is inside the due window, so follow-up only works on Asana tasks still due today or overdue (or within `lookahead_days`). The window does not limit other sources.
 - Runs stop starting sessions at `dispatch.max_spawns_per_run` or when `spawn.max_sessions` is reached.
@@ -47,9 +50,36 @@ existing session when it can:
   not resumed.
 
 Only Claude Code can be resumed by name: it is the only client with a
-transcript finder. Setting `resume_prompt` or `transcripts` for another
+transcript finder. The session is looked up by the title dispatch stored
+for it (its Claude Code session name, which survives a rename of the task
+in the tracker), or by the label for a session started before titles were
+stored. Setting `resume_prompt` or `transcripts` for another
 client has no effect. For Asana, a follow-up still needs the task to be
 inside the due window.
+
+#### Sessions you started yourself
+
+When a task already has a session you started yourself (found by the task id
+in its bus name, topic or links, or in its Claude Code title; see *Existing
+work* in [Dispatching tasks](dispatch.md#existing-work)), dispatch continues
+that one instead of starting a second:
+
+- A live session gets the task as a bus message from `dispatch.bus_sender`.
+- An ended Claude Code session is reopened with the client's `resume_prompt`
+  template in a new tmux window. Its folder is read from the session file,
+  not from the project map, and the `continue` prompt file
+  (`dispatch.duplicates.continue_playbook`) is its next message. Only Claude Code can be reopened; Codex, agy and opencode
+  sessions count only while live.
+- The same limits apply as for dispatch's own sessions (soft limit, per-run
+  limit, spawn cap, `dispatch.resume_max_transcript_mb`). An ended session is
+  not reopened when its folder opted out of the bus or is not wired for that
+  client; run `agent-bus init` there to allow it. The difference:
+  when the session cannot be reopened, no fresh session is started (dispatch's
+  own sessions fall back to a new one). The task waits, a dispatcher is asked,
+  or you get an `existing work found` alert.
+- The reopened session joins the bus under the dispatch label and you get the
+  usual session alerts for it. Its folder is never removed by worktree
+  cleanup.
 
 ### Closing finished windows
 
@@ -121,7 +151,8 @@ for each worktree it keeps.
 
 Message events use the same notifiers as tasks. The events are
 `message` (a `notify` rule matched), `draft_ready`, `needs_owner`,
-`incident_opened`, `incident_closed` and `incident_report`. An alert is
+`incident_opened`, `incident_closed`, `incident_report` and `existing_work`
+(existing work found for a task that dispatch could not continue). An alert is
 titled with the email subject when the source gives one (Maildir), cleaned to
 one line and capped at `title_max_chars` like a task title; otherwise it is
 titled with the rule name, or `message`. A `draft_ready` alert for a reply

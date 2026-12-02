@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from .. import repo_identity, resolution, status
-from . import runner, settings, store as store_mod
+from . import duplicates, runner, settings, store as store_mod
 from .actor import ACTOR_CLI, ACTOR_DISPATCHER, actor_for  # noqa: F401
 from .model import clean_text, clean_untrusted, is_untrusted
 from .store import DispatchStore, TaskRecord
@@ -66,6 +66,8 @@ def candidates(store: DispatchStore, rows: list, dispatch_cfg: Mapping) -> list[
                 "repo": record.repo,
                 "label": record.label,
                 "held": bool(record.held_at and not record.approved_at),
+                "existing_work": len(duplicates.shown_keys(record.existing_work_shown)),
+                "existing_sessions": sorted(duplicates.session_refs(record.existing_work_shown)),
                 "session": (
                     {"name": row.name, "state": row.state, "live": bool(row.live)}
                     if row is not None
@@ -134,6 +136,7 @@ def decide(
     client: str | None = None,
     model: str | None = None,
     clone: bool = False,
+    session: str | None = None,
     now: str,
     actor: str,
     rows: list | None = None,
@@ -153,6 +156,15 @@ def decide(
             )
     if action not in settings.DECISIONS:
         raise DecisionError(f"unknown action {action!r}; use one of {', '.join(settings.DECISIONS)}")
+    if session is not None:
+        if action != "resume":
+            raise DecisionError("--session only applies to resume")
+        if session not in duplicates.session_refs(record.existing_work_shown):
+            raise DecisionError(
+                f"--session does not name an existing session listed for task {task_id}; "
+                "the references are under existing_sessions in "
+                "`agent-bus dispatch candidates --json`"
+            )
     if action not in _SPAWNING:
         if repo is not None or client is not None or model is not None or clone:
             raise DecisionError(
@@ -170,13 +182,14 @@ def decide(
         decision=action, decision_at=now, decision_reason=stored_reason,
         decision_repo=decision_repo, decision_client=client, decision_model=model,
         decision_clone="1" if clone else None,
+        decision_session=session,
     )
     store.log_event(
         at=now, event=store_mod.EVENT_DECIDE, actor=actor,
         source=record.source, task_id=record.task_id,
         detail={
             "action": action, "reason": stored_reason, "repo": decision_repo,
-            "client": client, "model": model, "clone": clone,
+            "client": client, "model": model, "clone": clone, "session": session,
         },
     )
     return updated

@@ -308,11 +308,13 @@ class SpawnRecord:
     remote: bool
     spawned_at: str
     role: str | None = None
+    # the exact session title the spawn gave the client; None: the label named it
+    session_title: str | None = None
 
 
 _SPAWN_COLUMNS = (
     "name, client, repo_id, repo_path, work_dir, model, prompt_file, "
-    "tmux_session, tmux_window, remote, spawned_at, role"
+    "tmux_session, tmux_window, remote, spawned_at, role, session_title"
 )
 
 
@@ -662,13 +664,13 @@ class Storage:
         with self.connect() as conn:
             conn.execute(
                 f"INSERT OR REPLACE INTO spawns ({_SPAWN_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.name, record.client, record.repo_id,
                     record.repo_path, record.work_dir, record.model,
                     record.prompt_file, record.tmux_session,
                     record.tmux_window, int(record.remote), record.spawned_at,
-                    record.role,
+                    record.role, record.session_title,
                 ),
             )
 
@@ -1373,6 +1375,18 @@ class Storage:
             )
         assert routes is not None  # pushes are only planned with routes
         return push.push_wake(routes, plan.agent.name, plan.pushes)
+
+    def oldest_unread_sent_at(self, *, to: str, from_agent: str) -> str | None:
+        """The `sent_at` of the oldest unread message from `from_agent` to the
+        exact agent name `to`, or None."""
+        self.init_schema()
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT MIN(sent_at) AS oldest FROM messages "
+                "WHERE to_agent = ? AND from_agent = ? AND read_at IS NULL",
+                (to, from_agent),
+            ).fetchone()
+        return row["oldest"] if row and row["oldest"] else None
 
     def pending_count(self, *, agent: str, actionable_only: bool = False) -> int:
         """Unread messages `agent` may drain. `actionable_only` leaves out
