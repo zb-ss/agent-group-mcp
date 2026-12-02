@@ -759,6 +759,11 @@ def build_parser() -> argparse.ArgumentParser:
             "Local multi-agent message bus. Tools talk over MCP; the CLI "
             "talks directly to the SQLite store + audit log."
         ),
+        epilog=(
+            "This list shows top-level commands only. Run `agent-bus COMMAND --help` "
+            "for a command's options and subcommands: `agent-bus dispatch --help` "
+            "lists reply drafts, messages, incidents and the decision log."
+        ),
     )
     p.add_argument(
         "--version",
@@ -770,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # send
     s = sub.add_parser("send", help="Send a message (default: broadcast)")
-    s.add_argument("body")
+    s.add_argument("body", help="Message text.")
     s.add_argument("--to", help="Recipient name. Default '*' (broadcast).")
     s.add_argument("--thread", help="Continue an existing thread by ID.")
     s.add_argument("--name", help="Identity to send as. Default env or 'human'.")
@@ -780,7 +785,9 @@ def build_parser() -> argparse.ArgumentParser:
     # inbox
     s = sub.add_parser("inbox", help="Read this agent's unread messages.")
     s.add_argument("--name", help="Whose inbox to read. Default env or 'human'.")
-    s.add_argument("--limit", type=int, default=50)
+    s.add_argument(
+        "--limit", type=int, default=50, metavar="N", help="Read at most N messages (default 50)."
+    )
     s.add_argument("--peek", action="store_true", help="Don't mark messages read.")
     s.add_argument(
         "--short",
@@ -811,7 +818,9 @@ def build_parser() -> argparse.ArgumentParser:
     # tail
     s = sub.add_parser("tail", help="Tail the audit log (one-line summaries).")
     s.add_argument("-f", "--follow", action="store_true", help="Stream new rows live.")
-    s.add_argument("--limit", type=int, default=50)
+    s.add_argument(
+        "--limit", type=int, default=50, metavar="N", help="Show the newest N rows (default 50)."
+    )
     s.add_argument(
         "--full",
         action="store_true",

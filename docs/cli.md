@@ -24,6 +24,11 @@ agent-bus wake-register [--client ID]        # run by an agy agent when asked: l
 agent-bus serve [--client ID]                # same as python -m agent_bus.server
 ```
 
+`agent-bus --help` lists the top-level commands only. Each command has its own
+`--help` with its options and subcommands: `agent-bus dispatch --help` lists
+the dispatch commands (reply drafts, messages, incidents, the decision log),
+and `agent-bus dispatch drafts --help` goes one level further.
+
 **Identity defaults** for the CLI: `$AGENT_BUS_NAME` → `human`. That
 identity is auto-registered in the `agents` table the first time it
 sends, so peers can address you directly. Speaking as somebody else

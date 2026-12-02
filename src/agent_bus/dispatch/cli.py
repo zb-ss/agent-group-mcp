@@ -10,6 +10,8 @@ import argparse
 import json
 import sys
 
+DRAFT_ID_HELP = "Draft id, from `dispatch drafts list`."
+
 
 def _err(message: str) -> None:
     sys.stderr.write(f"agent-bus: {message}\n")
@@ -781,11 +783,14 @@ def cmd_dispatcher_status(args: argparse.Namespace) -> int:
 def register(sub) -> None:
     d = sub.add_parser(
         "dispatch",
-        help="Start sessions for due tasks from a task source, on a timer.",
+        help="Start sessions for due tasks on a timer; review reply drafts, messages, "
+        "incidents and decisions.",
         description=(
             "Read due tasks from a task source, map them to repos, and start "
             "agent sessions with a playbook prompt (or only notify). Meant to "
-            "run from a timer: see `dispatch install-timer`."
+            "run from a timer: see `dispatch install-timer`. The same command "
+            "reviews reply drafts (`dispatch drafts`), the messages that alerted "
+            "you (`dispatch messages`), incidents and the decision log."
         ),
     )
     dsub = d.add_subparsers(dest="dispatch_command", required=True)
@@ -817,7 +822,12 @@ def register(sub) -> None:
         "decide", help="Record the dispatcher's decision on a candidate (dispatcher only)."
     )
     s.add_argument("task_id", metavar="TASK_ID", help="The candidate task's id.")
-    s.add_argument("--action", required=True, choices=("start", "resume", "skip", "ask"))  # mirrors settings.DECISIONS; not imported here
+    s.add_argument(
+        "--action", required=True,
+        choices=("start", "resume", "skip", "ask"),  # mirrors settings.DECISIONS; not imported here
+        help="start: a new session; resume: continue the existing session; skip: mark the "
+        "task handled (give --reason); ask: keep it pending and ask the owner.",
+    )
     s.add_argument("--source", help="Task source name, when the id exists in several.")
     s.add_argument("--reason", help="Why; kept in the decision log.")
     s.add_argument("--repo", help="Repo remote for a task of an unmapped project.")
@@ -844,19 +854,19 @@ def register(sub) -> None:
     s.set_defaults(func=cmd_drafts_list)
 
     s = psub.add_parser("show", help="Show one draft (its text is untrusted model output).")
-    s.add_argument("draft_id", type=int, metavar="ID")
+    s.add_argument("draft_id", type=int, metavar="ID", help=DRAFT_ID_HELP)
     s.add_argument("--json", action="store_true", help="Emit JSON.")
     s.set_defaults(func=cmd_drafts_show)
 
     s = psub.add_parser("edit", help="Replace a pending draft's text from a file.")
-    s.add_argument("draft_id", type=int, metavar="ID")
+    s.add_argument("draft_id", type=int, metavar="ID", help=DRAFT_ID_HELP)
     s.add_argument("--file", required=True, help="File with the new text; - reads stdin.")
     s.set_defaults(func=cmd_drafts_edit)
 
     s = psub.add_parser(
         "approve", help="Deliver a draft: post to Slack, or place it in the mailbox Drafts folder."
     )
-    s.add_argument("draft_id", type=int, metavar="ID")
+    s.add_argument("draft_id", type=int, metavar="ID", help=DRAFT_ID_HELP)
     s.add_argument(
         "--yes", action="store_true",
         help="Skip the terminal confirmation; accepted only for the verified dispatcher.",
@@ -864,7 +874,7 @@ def register(sub) -> None:
     s.set_defaults(func=cmd_drafts_approve)
 
     s = psub.add_parser("discard", help="Discard a pending draft.")
-    s.add_argument("draft_id", type=int, metavar="ID")
+    s.add_argument("draft_id", type=int, metavar="ID", help=DRAFT_ID_HELP)
     s.set_defaults(func=cmd_drafts_discard)
 
     s = psub.add_parser(
@@ -872,7 +882,7 @@ def register(sub) -> None:
         help="Make a draft stuck in sending (past dispatch.drafts.sending_stale_minutes) "
         "pending again.",
     )
-    s.add_argument("draft_id", type=int, metavar="ID")
+    s.add_argument("draft_id", type=int, metavar="ID", help=DRAFT_ID_HELP)
     s.add_argument(
         "--yes", action="store_true",
         help="Skip the terminal confirmation; accepted only for the verified dispatcher.",
@@ -888,7 +898,9 @@ def register(sub) -> None:
     s.set_defaults(func=cmd_incidents_list)
 
     s = isub.add_parser("close", help="Close an open incident and tell its session.")
-    s.add_argument("incident_id", type=int, metavar="ID")
+    s.add_argument(
+        "incident_id", type=int, metavar="ID", help="Incident id, from `dispatch incidents list`."
+    )
     s.set_defaults(func=cmd_incidents_close)
 
     from . import github_cli
