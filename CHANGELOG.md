@@ -3,11 +3,12 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
-## Unreleased
+## 0.8.2
 
 Dispatch no longer starts a second session for a task you already work on:
 it finds your existing session and continues it. An idle dispatcher is also
-woken when dispatch mail stays unread.
+woken when dispatch mail stays unread, and dispatched sessions are named with
+the full task title.
 
 ### Added
 
@@ -64,10 +65,16 @@ woken when dispatch mail stays unread.
 
 ### Upgrading
 
+- `dispatch.db` migrates on the next real dispatch run (step 7 to 8,
+  additive). 0.8.1 still runs against the migrated database.
 - The bus database migrates to step 9 on first use (a nullable
   `spawns.session_title` column). A copy is kept next to it as
   `bus.db.pre-migrate-<version>`, and an older build keeps working against the
   migrated database.
+- No config change is needed. Two cases need a look: a config that overrides
+  the `claude` spawn template keeps naming sessions with the short label until
+  it uses `{title}`, and a config that sets its own `dispatch.notify_on` must
+  add `existing_work` to get that alert. No re-wiring, no new dependencies.
 
 ## 0.8.1
 
