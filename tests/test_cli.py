@@ -830,3 +830,50 @@ def test_status_passes_the_git_budget_from_config(bus_paths, monkeypatch, capsys
     )
     cli.cmd_status(argparse.Namespace(all=False, json=True))
     assert seen == {"budget_seconds": 2.5}
+
+
+def _commands(parser, path=()):
+    """Yield (command path, parser, help line) for every subcommand, depth first."""
+    import argparse
+
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            helps = {choice.dest: choice.help for choice in action._choices_actions}
+            for name, sub in action.choices.items():
+                yield (*path, name), sub, helps.get(name)
+                yield from _commands(sub, (*path, name))
+
+
+def test_cli_help_describes_every_command_option_and_argument():
+    import argparse
+
+    from agent_bus.cli import build_parser
+
+    missing = []
+    for path, sub, help_line in _commands(build_parser()):
+        if not help_line:
+            missing.append(" ".join(path))
+        for action in sub._actions:
+            if isinstance(action, (argparse._HelpAction, argparse._SubParsersAction)):
+                continue
+            if not action.help:
+                name = "/".join(action.option_strings) or action.dest
+                missing.append(f"{' '.join(path)} {name}")
+    assert missing == []
+
+
+def test_cli_top_level_help_points_to_subcommand_help():
+    result = _run_cli(["--help"])
+    assert result.returncode == 0
+    text = " ".join(result.stdout.split())
+    assert "Run `agent-bus COMMAND --help`" in text
+    assert "`agent-bus dispatch --help` lists reply drafts, messages" in text
+    assert "review reply drafts, messages, incidents and decisions" in text
+
+
+def test_cli_dispatch_help_names_drafts_and_messages():
+    result = _run_cli(["dispatch", "--help"])
+    assert result.returncode == 0
+    text = " ".join(result.stdout.split())
+    assert "`dispatch drafts`" in text
+    assert "`dispatch messages`" in text

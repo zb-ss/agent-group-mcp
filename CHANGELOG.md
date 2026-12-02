@@ -20,6 +20,14 @@ change behaviour, and each release says what to expect.
   asked or you get the `existing work found` alert, and a candidate lists
   such a session as `possibly running session`.
 
+### Changed
+
+- `agent-bus --help` now says that each command has its own `--help` with
+  its subcommands, and the `dispatch` line names reply drafts, messages,
+  incidents and decisions, which were hard to find from the top level.
+  Every option and argument now has a description, including what each
+  `dispatch decide --action` does.
+
 ## 0.8.2
 
 Dispatch no longer starts a second session for a task you already work on:

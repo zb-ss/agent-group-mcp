@@ -174,13 +174,13 @@ def register(dsub) -> None:
             "defaults to <web host>/owner/name, which matches the local clone's remote."
         ),
     )
-    s.add_argument("slug", metavar="OWNER/REPO")
+    s.add_argument("slug", metavar="OWNER/REPO", help="The GitHub repository, as owner/name.")
     s.add_argument("--source", default=DEFAULT_SOURCE, metavar="NAME", help="Source name (default github).")
     s.add_argument("--repo", metavar="REPO", help="Local repo id or name to map the repository to.")
     s.set_defaults(func=cmd_add)
 
     s = gsub.add_parser("remove", help="Stop watching a repository listed in config.json.")
-    s.add_argument("slug", metavar="OWNER/REPO")
+    s.add_argument("slug", metavar="OWNER/REPO", help="The GitHub repository, as owner/name.")
     s.add_argument("--source", default=DEFAULT_SOURCE, metavar="NAME", help="Source name (default github).")
     s.set_defaults(func=cmd_remove)
 
