@@ -694,12 +694,13 @@ def _send_candidate(
     else:
         why = "follow_up" if settings.resume_playbook(ctx.dispatch, type_) else "new_task"
     repo = None if unmapped else project["repo"]
+    states = duplicates.session_states(targets, _possibly_running(ctx, targets))
     body = triage.candidate_body(
         task=task, type_=type_, reason=why, repo=repo, label=label,
         session=_existing_session(ctx, label, record),
         over_soft_limit=_over_soft_limit(ctx, record),
         max_chars=ctx.dispatch["title_max_chars"],
-        existing_work=matches, sessions=duplicates.session_states(targets),
+        existing_work=matches, sessions=states,
         max_listed=ctx.dispatch["duplicates"]["max_listed"],
     )
     try:
@@ -713,7 +714,7 @@ def _send_candidate(
         "existing_work_shown": duplicates.shown(
             matches, targets,
             listed={m.key for m in triage.listed_matches(
-                matches, duplicates.session_states(targets),
+                matches, states,
                 ctx.dispatch["duplicates"]["max_listed"])}),
     }
     if record is not None and record.decision:
@@ -1162,6 +1163,32 @@ def _session_project(project: Mapping, repo: str) -> dict:
     return {**project, "repo": repo, "worktree": None, "fetch": False}
 
 
+def _possibly_running(ctx: _Ctx, targets: Sequence[Any]) -> frozenset[str]:
+    """The keys of the ended sessions a live session of the same client may
+    still hold: one registered for the same repo root, or a live session of
+    the client without a session id."""
+    if not any(t.mode == duplicates.MODE_RESUME for t in targets):
+        return frozenset()
+    live = _liveness(ctx)
+    if live is None:
+        return frozenset()
+    keys: set[str] = set()
+    for target in targets:
+        if target.mode == duplicates.MODE_RESUME and target.client in live.keyless:
+            keys.update(target.keys)
+            continue
+        if target.mode != duplicates.MODE_RESUME or not target.path:
+            continue
+        work_dir = duplicates.session_dir(
+            target.path, target.where, ctx.dispatch["duplicates"]["claude_tail_kb"] * 1024
+        )
+        if not work_dir or not os.path.isabs(work_dir) or not Path(work_dir).is_dir():
+            continue
+        if live.runs_in(target.client, str(resolution.find_repo_root(Path(work_dir)))):
+            keys.update(target.keys)
+    return frozenset(keys)
+
+
 def _is_wired(client: str, root: Path) -> bool:
     """True when `root` carries the client's own bus wiring (a client `init`
     cannot wire has none to check)."""
@@ -1206,6 +1233,11 @@ def _resume_check(
         # An unwired folder never claims the address registered for the
         # reopened session, so the bus could not follow it.
         return None, "its folder is not wired for the bus", None
+    # A live session's key can be out of date (a conversation switched inside a
+    # running client), so a session of that client in this folder may be this
+    # very conversation.
+    if ctx.liveness.runs_in(target.client, str(root)):
+        return None, f"a running {target.client} session in that folder may still hold it", None
     idle = (ctx.now.timestamp() - stat.st_mtime) / 60
     if idle < ctx.dispatch["duplicates"]["resume_quiet_minutes"]:
         return None, None, int(idle)
@@ -1468,6 +1500,12 @@ def _spawn_task(
         if found is not None:
             return _resume_task(ctx, task, record, type_, project_id, project, label,
                                 prior, found, resume_playbook)
+        if isinstance(why, _Held):
+            # The owner's session cannot be reopened and no fresh one is started,
+            # as for any continued session that cannot be reopened.
+            matches, targets = _existing_work(ctx, task, record, type_, label, project)
+            return _not_continued(ctx, task, record, type_, project, label, matches,
+                                  targets, why)
         new_reason = f"new session: {why}"
         blocked = _existing_work_gate(ctx, task, record, type_, project_id, project, label)
         if blocked is not None:
@@ -1633,6 +1671,11 @@ def _session_dirs(record: TaskRecord, row: Any | None) -> tuple[str | None, str 
             record.clone_path or (row.repo_path if row else None))
 
 
+class _Held(str):
+    """A reason a continued owner session is not reopened that must not lead to
+    a fresh session: it may still be running."""
+
+
 def _resumable(
     ctx: _Ctx, record: TaskRecord, row: Any | None, project: Mapping, label: str,
 ) -> tuple[ResumableSession | None, str]:
@@ -1643,6 +1686,15 @@ def _resumable(
     work_dir, clone = _session_dirs(record, row)
     if not work_dir or not clone or not Path(work_dir).is_dir():
         return None, "its working folder is gone"
+    info = duplicates.continued(record.continued_session)
+    if info and info.get("mode") == duplicates.MODE_RESUME and info.get("work_dir"):
+        # The owner's folder: a reopen by title bypasses `_resume_check`, so the
+        # same rule applies here.
+        live = _liveness(ctx)
+        if live is None:
+            return None, _Held("the bus could not say whether it is still running")
+        if live.runs_in(client, str(resolution.find_repo_root(Path(work_dir)))):
+            return None, _Held(f"a running {client} session in that folder may still hold it")
     found = ctx.find_session(
         client, cfg=ctx.cfg, clone=Path(clone), work_dir=Path(work_dir),
         label=record.label or label, title=record.session_title,

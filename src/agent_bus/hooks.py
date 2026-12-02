@@ -117,7 +117,9 @@ def _identify(
     name, dialect = resolve_agent(store, payload, client)
     if name is None:
         return None, dialect
-    return session_of(store, name, payload, dialect, ancestry=ancestry), dialect
+    return session_of(
+        store, name, payload, dialect, ancestry=ancestry, follow_switch=True
+    ), dialect
 
 
 @dataclass(frozen=True)
@@ -260,22 +262,43 @@ def resolve_agent(
 
 def session_of(
     store: Storage, name: str, payload: dict, dialect: HookDialect,
-    *, ancestry: list[Proc] | None = None,
+    *, ancestry: list[Proc] | None = None, follow_switch: bool = False,
 ) -> str:
     """The session address this hook runs for, when this one can be told;
     otherwise the client address all its sessions share. Never a session
     address merely asked for (`AGENT_BUS_SESSION`): another session may
-    hold it. `ancestry` saves looking this process's up again."""
+    hold it. `ancestry` saves looking this process's up again.
+
+    `follow_switch` is for a fresh hook run, whose payload names the
+    conversation the client is in now; a caller that holds an older
+    payload must leave it off."""
     parsed = identity.parse_or_none(name)
     if not settings.sessions_enabled() or parsed is None or parsed.client_address is None:
         return name
-    key = dialect.session_from_payload(payload) or clients.session_key(
-        parsed.client, os.environ
-    )
-    found = SessionRegistry(store).for_hook(
+    reported = dialect.session_from_payload(payload)
+    key = reported or clients.session_key(parsed.client, os.environ)
+    registry = SessionRegistry(store)
+    if follow_switch and reported and clients.switches_in_process(parsed.client):
+        ancestry = procs.ancestry() if ancestry is None else ancestry
+        _follow_switch(registry, parsed.client_address, reported, ancestry)
+    found = registry.for_hook(
         parsed.client_address, session_key=key, ancestry=ancestry
     )
     return found or parsed.client_address
+
+
+def _follow_switch(
+    registry: SessionRegistry, client_address: str, reported: str, ancestry: list[Proc]
+) -> None:
+    """The client moved to another conversation without restarting
+    (/resume, /clear): its session row follows. Best-effort, like
+    `_note_route`; never raises."""
+    try:
+        registry.rekey(client_address, reported, ancestry=ancestry)
+    except (sqlite3.Error, OSError) as e:
+        sys.stderr.write(
+            f"agent-bus hook: could not record this session's new conversation id: {e}\n"
+        )
 
 
 GROUP_LEGEND = (

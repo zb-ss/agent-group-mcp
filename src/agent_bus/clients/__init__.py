@@ -47,6 +47,11 @@ _PUSH_COMMANDS: dict[str, Callable[..., list[str]]] = {
 # message joins the running turn rather than starting an empty one after it.
 _PUSHED_WHILE_BUSY: frozenset[str] = frozenset({agy.CLIENT_ID})
 
+# Clients whose one process serves one conversation at a time and can move to
+# another without restarting (Claude Code: /resume, /clear). A hook's session
+# id then replaces the one the session's server registered with.
+_SWITCHES_IN_PROCESS: frozenset[str] = frozenset({claude.CLIENT_ID})
+
 # Of those, the clients whose command also needs credentials that only the
 # commands their agent runs receive: the agent registers them first.
 _PUSH_REGISTRATIONS: dict[str, PushRegistration] = {
@@ -111,6 +116,13 @@ def push_command(client: str, *, thread: str, executable: str | None) -> list[st
     """The argv that starts a turn in `client`'s session `thread`.
     Raises KeyError for a client that cannot be pushed to."""
     return _PUSH_COMMANDS[client](thread=thread, executable=executable)
+
+
+def switches_in_process(client: str | None) -> bool:
+    """Whether `client`'s process can move to another conversation without
+    restarting its servers, so a hook's session id may replace the one a
+    session registered with."""
+    return (client or "") in _SWITCHES_IN_PROCESS and not requires_session_key(client)
 
 
 def pushed_while_busy(client: str | None) -> bool:

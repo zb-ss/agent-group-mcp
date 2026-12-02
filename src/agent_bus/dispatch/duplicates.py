@@ -22,6 +22,7 @@ from pathlib import Path
 
 from .. import identity
 from ..clients import claude
+from ..session_ids import is_session_id  # noqa: F401  (re-exported)
 from ..storage import TIMESTAMP_FORMAT
 from . import model, settings
 
@@ -32,17 +33,11 @@ MODE_MESSAGE = "message"
 MODE_RESUME = "resume"
 STATE_LIVE = "live"
 STATE_ENDED = "ended"
+STATE_POSSIBLY_RUNNING = "possibly running"
 
-_SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _CWD_MARKER = b'"cwd"'
 _TITLE_MARKER = b'"custom-title"'
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]")
-
-
-def is_session_id(value: object) -> bool:
-    """A UUID-like token: the only form ever handed to a client's resume
-    command."""
-    return isinstance(value, str) and _SESSION_ID.fullmatch(value) is not None
 
 
 @dataclass(frozen=True)
@@ -423,11 +418,27 @@ def session_identity(row) -> str | None:
     return f"{pid}|{started}|{address}"
 
 
+def _real_folder(path) -> str | None:
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+
+
 @dataclass(frozen=True)
 class Liveness:
     keys: Mapping[str, str]
     keyless: frozenset[str]
     identities: Mapping[str, str] = field(default_factory=dict)  # identity -> name
+    # client -> repo roots of its live sessions
+    folders: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def runs_in(self, client: str | None, folder: str | None) -> bool:
+        """Whether a live session of `client` is registered for `folder`."""
+        real = _real_folder(folder)
+        return real is not None and real in self.folders.get(client or "", frozenset())
 
     def identity_of(self, name: str) -> str | None:
         return next((i for i, n in self.identities.items() if n == name), None)
@@ -446,17 +457,25 @@ def liveness(live_rows) -> Liveness:
     keys: dict[str, str] = {}
     keyless: set[str] = set()
     identities: dict[str, str] = {}
+    folders: dict[str, set[str]] = {}
     for row in live_rows:
         who = session_identity(row)
         if who is not None:
             identities[who] = row.name
+        parsed = identity.parse_or_none(row.client_address)
+        client = parsed.client if parsed is not None else None
+        folder = _real_folder(getattr(row, "repo_path", None))
+        if client and folder:
+            folders.setdefault(client, set()).add(folder)
         if row.session_key:
             keys[row.session_key] = row.name
             continue
-        parsed = identity.parse_or_none(row.client_address)
-        if parsed is not None and parsed.client:
-            keyless.add(parsed.client)
-    return Liveness(keys, frozenset(keyless), identities)
+        if client:
+            keyless.add(client)
+    return Liveness(
+        keys, frozenset(keyless), identities,
+        {c: frozenset(f) for c, f in folders.items()},
+    )
 
 
 @dataclass(frozen=True)
@@ -549,10 +568,17 @@ def targets(matches: Sequence[Match], *, liveness: Liveness | None, exclude) -> 
     return found
 
 
-def session_states(found_targets: Sequence[Target]) -> dict[str, str]:
+def session_states(
+    found_targets: Sequence[Target], possibly_running: Collection[str] = (),
+) -> dict[str, str]:
     states: dict[str, str] = {}
     for target in found_targets:
-        state = STATE_LIVE if target.mode == MODE_MESSAGE else STATE_ENDED
+        if target.mode == MODE_MESSAGE:
+            state = STATE_LIVE
+        elif any(key in possibly_running for key in target.keys):
+            state = STATE_POSSIBLY_RUNNING
+        else:
+            state = STATE_ENDED
         for key in target.keys:
             states[key] = state
     return states

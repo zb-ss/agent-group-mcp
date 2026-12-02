@@ -156,6 +156,16 @@ the bus: each MCP server claims one when it starts.
   they can deliver shared mail only. A hook that cannot tell which
   session it runs for surfaces only the shared
   address's mail — never another session's own.
+- Claude Code can move to another conversation without restarting
+  (`/resume`, `/clear`). Its MCP server keeps running, so the session keeps
+  its address, and the next prompt or stop hook records the new session id
+  for it (the session start hook too, where the wake watcher runs), unless
+  another running session already holds that id. Only the session of the
+  hook's own client process changes. The reservation described below follows
+  the id: the address belongs to the conversation the process is in, and a
+  conversation it left earlier gets a new number when it is resumed in a new
+  process (a label can be taken again as usual). After an MCP server restart
+  inside the same client the id can be the older one until the next hook.
 - A session ends with its server process. A numbered address is then given
   up and its unread mail moves to the shared address; a labelled one is
   kept, mail included, for whichever session takes that label next. For

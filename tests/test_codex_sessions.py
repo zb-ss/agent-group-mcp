@@ -17,7 +17,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.shared.context import RequestContext
 from mcp.types import RequestParams
 
-from agent_bus import clients, identity
+from agent_bus import clients, identity, procs
 from agent_bus.hooks import run_hook_user_prompt
 from agent_bus.server import build_mcp, start
 from agent_bus.sessions import SessionError, SessionRegistry
@@ -110,6 +110,19 @@ def test_hooks_use_payload_thread_id_and_leave_sibling_mail(
     )
     assert "for second" in out.getvalue() and "for first" not in out.getvalue()
     assert [m["body"] for m in _call(a, "read_inbox")] == ["for first"]
+
+
+def test_a_codex_hook_never_rekeys_a_thread(storage, fake_procs, monkeypatch):
+    daemon = fake_procs.proc("codex")
+    first, a = _server(storage, fake_procs, daemon)
+    _call(a, "whoami", thread="thread-a")
+    monkeypatch.setattr(procs, "ancestry", lambda pid=None: [daemon])
+    monkeypatch.setenv("AGENT_BUS_NAME", ADDRESS)
+    run_hook_user_prompt(
+        storage=storage, client="codex", stdout=io.StringIO(),
+        stdin=io.StringIO(json.dumps({"session_id": "thread-b", "cwd": REPO})),
+    )
+    assert {r.session_key for r in first.registry.live(ADDRESS)} == {"thread-a"}
 
 
 def test_new_codex_threads_do_not_inherit_ended_sibling_addresses(storage, fake_procs):
@@ -300,3 +313,12 @@ def test_real_stdio_servers_preserve_thread_isolation(bus_paths):
             wrong = await sessions[3].call_tool("read_inbox", {}, meta={"threadId": "wrong"})
             assert wrong.isError
     asyncio.run(exercise())
+
+
+def test_a_codex_thread_is_never_rekeyed_by_a_hook(storage, fake_procs):
+    daemon = fake_procs.proc("codex")
+    me, mcp = _server(storage, fake_procs, daemon)
+    _call(mcp, "whoami", thread="thread-a")
+
+    assert me.registry.rekey(ADDRESS, "thread-b", ancestry=[daemon]) is None
+    assert me.registry.get(me.process, ADDRESS).session_key == "thread-a"

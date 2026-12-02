@@ -47,6 +47,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import audit, clients, identity, procs, settings
 from .procs import Proc
+from .session_ids import is_session_id
 from .storage import STATE_STARTING, Storage, move_spawn_in, register_in
 
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -467,6 +468,79 @@ class SessionRegistry:
                 raise
         self._audit("bind", new, f"{new!r} bound to its client thread", now, previous=row.name)
         return new
+
+    def rekey(
+        self, client_address: str, session_key: str, *, ancestry: list[Proc] | None = None,
+    ) -> str | None:
+        """Follow a client process that moved to another conversation
+        without restarting (Claude Code's /resume and /clear): give the
+        session the id the hook reports. Returns the session's name when a
+        key changed, else None.
+
+        Only the rows of the hook's own client process change, never a row
+        matched by id alone. Nothing changes when the id is not UUID-like,
+        when any other running session on the bus (under any client
+        address) already holds it, or when that process serves more than
+        one name. A client that requires a session key is never touched.
+
+        Trade-off: the address reservation follows the id, so a conversation
+        the process left gets a new number when it is resumed in a fresh
+        process; the conversation the process is in keeps the address."""
+        client = identity.parse(client_address).client
+        if not is_session_id(session_key) or not clients.switches_in_process(client):
+            return None
+        self.storage.init_schema()
+        with self.storage.connect() as conn:
+            open_rows = [
+                r for r in self._rows(conn, client_address)
+                if r.ended_at is None and r.session_key != session_key
+            ]
+        if not open_rows:
+            return None
+        own = procs.client_of(procs.ancestry() if ancestry is None else ancestry)
+        if own is None or not any(r.client_process == own for r in open_rows):
+            return None
+        rows, over = self._look(None)
+        live = [r for r in rows if r.key not in over]
+        mine = [
+            r for r in live
+            if r.client_address == client_address and r.client_process == own
+        ]
+        if len({r.name for r in mine}) != 1:
+            return None
+        stale = [r for r in mine if r.session_key != session_key]
+        mine_keys = {r.key for r in mine}
+        if not stale or any(
+            r.key not in mine_keys and r.session_key == session_key for r in live
+        ):
+            return None
+        now = _utc_now_iso()
+        changed = 0
+        with self.storage.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                taken = any(
+                    r.key not in mine_keys and r.key not in over and r.ended_at is None
+                    and r.session_key == session_key
+                    for r in self._rows(conn, None)
+                )
+                if not taken:
+                    for row in stale:
+                        changed += conn.execute(
+                            "UPDATE sessions SET session_key = ? WHERE server_pid = ? "
+                            "AND server_started = ? AND client_address = ? "
+                            "AND ended_at IS NULL",
+                            (session_key, row.server.pid, row.server.started, client_address),
+                        ).rowcount
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        if not changed:
+            return None
+        name = stale[0].name
+        self._audit("rekey", name, f"{name!r} follows its client to another conversation", now)
+        return name
 
     def _resume_bound(
         self, conn: sqlite3.Connection, row: SessionRow, rows: list[SessionRow],

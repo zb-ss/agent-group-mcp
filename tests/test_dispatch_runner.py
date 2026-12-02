@@ -2181,12 +2181,13 @@ def _claude_session(tmp_path, session_id=SESSION_1, title=TITLE, folder="repo-b"
     return work, transcript
 
 
-def _live(name, key, client_address="repo-b/claude", pid=None):
+def _live(name, key, client_address="repo-b/claude", pid=None, repo_path=None):
     """A live bus session; `pid` gives it a server process, the identity that
     survives a rename."""
     server = types.SimpleNamespace(pid=pid, started="2030-01-07T08:00:00Z") if pid else None
     return types.SimpleNamespace(
-        name=name, session_key=key, client_address=client_address, server=server)
+        name=name, session_key=key, client_address=client_address, server=server,
+        repo_path=repo_path)
 
 
 def _bus_row(name, live=True):
@@ -2296,6 +2297,70 @@ def test_running_session_without_a_key_blocks_the_resume(h, tmp_path):
     assert len(_alerts(h)) == 1
     h.go(live_sessions=live)
     assert len(_alerts(h)) == 1
+
+
+FOLDER_PROBLEM = "a running claude session in that folder may still hold it"
+
+
+def test_running_session_in_that_folder_blocks_the_resume(h, tmp_path):
+    work, _ = _ended(h, tmp_path / "w")
+    live = lambda: [_live("repo-b/claude-2", SESSION_2, repo_path=str(work))]  # noqa: E731
+    decision, = h.go(live_sessions=live).decisions
+    assert decision.result == "skipped"
+    assert decision.reason.startswith("existing work found (claude_title)")
+    assert FOLDER_PROBLEM in decision.reason
+    _nothing_started(h)
+    assert len(_alerts(h)) == 1
+    last = _existing_events(h)[-1]
+    assert last["result"] == "blocked" and FOLDER_PROBLEM in json.dumps(last)
+    h.go(live_sessions=live)
+    assert len(_alerts(h)) == 1
+
+
+def test_running_session_in_that_folder_blocks_even_when_recent(h, tmp_path):
+    work, _ = _ended(h, tmp_path / "w", minutes_ago=2)
+    live = lambda: [_live("repo-b/claude-2", SESSION_2, repo_path=str(work))]  # noqa: E731
+    decision, = h.go(live_sessions=live).decisions
+    assert FOLDER_PROBLEM in decision.reason and "waiting" not in decision.reason
+    _nothing_started(h)
+
+
+def test_running_session_in_another_folder_does_not_block(h, tmp_path):
+    work, transcript = _ended(h, tmp_path / "w")
+    live = lambda: [_live("repo-b/claude-2", SESSION_2, repo_path=str(tmp_path / "elsewhere"))]  # noqa: E731
+    decision, = h.go(live_sessions=live).decisions
+    assert decision.result == "resumed"
+    _assert_resumed_in_own_folder(h, work, transcript)
+
+
+def test_running_session_of_another_client_in_that_folder_does_not_block(h, tmp_path):
+    work, _ = _ended(h, tmp_path / "w")
+    live = lambda: [_live("repo-b/codex-1", "thread-x", client_address="repo-b/codex",  # noqa: E731
+                          repo_path=str(work))]
+    decision, = h.go(live_sessions=live).decisions
+    assert decision.result == "resumed"
+
+
+def test_dispatcher_sees_a_session_in_a_running_folder_as_possibly_running(h, tmp_path):
+    _with_dispatcher(h)
+    work, _ = _ended(h, tmp_path / "w")
+    live = lambda: [_live("repo-b/claude-2", SESSION_2, repo_path=str(work))]  # noqa: E731
+    assert [d.result for d in h.go(live_sessions=live).decisions] == ["delegated"]
+    ref = _shown_ref(h)
+    assert f"existing_work: {ref} | claude_title | possibly running session | " in h.send.calls[0][2]
+    _decide(h, "resume", decision_session=ref)
+    decision, = h.go(live_sessions=live).decisions
+    _nothing_started(h)
+    assert "may still hold it" in decision.reason
+    assert "the dispatcher was asked again" in decision.reason
+
+
+def test_dispatcher_sees_a_session_blocked_by_a_keyless_one_as_possibly_running(h, tmp_path):
+    _with_dispatcher(h)
+    _ended(h, tmp_path / "w")
+    live = lambda: [_live("repo-b/claude-2", None)]  # noqa: E731
+    assert [d.result for d in h.go(live_sessions=live).decisions] == ["delegated"]
+    assert "| claude_title | possibly running session | " in h.send.calls[0][2]
 
 
 def test_unreadable_live_sessions_block_the_resume(h, tmp_path):
@@ -2500,6 +2565,78 @@ def test_later_follow_ups_go_to_the_continued_session(h, tmp_path):
     h.source.tasks = [_task(comment="2030-01-07T09:00:00.000000Z")]
     assert [d.result for d in h.go(live_sessions=lambda: []).decisions] == ["resumed"]
     assert [r.session_id for r in h.resume.requests] == [SESSION_1, SESSION_1]
+
+
+def test_a_follow_up_does_not_reopen_a_continued_session_a_live_one_may_hold(h, tmp_path):
+    h.find.size = None  # dispatch has no session of its own
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    assert len(h.resume.requests) == 1
+    h.find.size = 1024 * 1024  # the owner's session is found by its title
+    h.rows = []
+    h.source.tasks = [_task(comment="2030-01-07T09:00:00.000000Z")]
+    held = lambda: [_live("repo-b/claude-2", SESSION_2, repo_path=str(work))]
+    report = h.go(live_sessions=held)
+    assert len(h.resume.requests) == 1
+    assert h.spawn.requests == []
+    assert any("may still hold it" in (d.reason or "") for d in report.decisions)
+    h.source.tasks = [_task(comment="2030-01-07T10:00:00.000000Z")]
+    h.go(live_sessions=lambda: [])
+    assert len(h.resume.requests) == 2
+
+
+def test_a_follow_up_waits_when_the_bus_cannot_say_whether_the_session_runs(
+    h, tmp_path, monkeypatch
+):
+    h.find.size = None  # dispatch has no session of its own
+    _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    assert len(h.resume.requests) == 1
+    h.find.size = 1024 * 1024
+    h.rows = []
+    h.source.tasks = [_task(comment="2030-01-07T09:00:00.000000Z")]
+    # The follow step does not answer first, so the reopen check reads liveness.
+    monkeypatch.setattr(runner, "_follow", lambda ctx, record: (runner.FOLLOW_NONE, None))
+
+    def locked():
+        raise sqlite3.OperationalError("database is locked")
+
+    report = h.go(live_sessions=locked)
+    assert h.spawn.requests == [] and len(h.resume.requests) == 1
+    (decision,) = report.decisions
+    assert decision.result == "skipped"
+    assert "the bus could not say whether it is still running" in decision.reason
+    assert "not started" in decision.reason
+
+
+def test_a_candidate_with_no_existing_work_does_not_read_the_live_sessions(h):
+    _with_dispatcher(h)
+
+    def locked():
+        raise sqlite3.OperationalError("locked")
+
+    report = h.go(live_sessions=locked)
+    assert [d.result for d in report.decisions] == ["delegated"]
+    assert not any("live sessions unreadable" in e for e in report.errors)
+
+
+def test_a_held_session_is_not_replaced_when_the_existing_work_search_finds_nothing(
+    h, tmp_path
+):
+    h.find.size = None
+    work, transcript = _ended(h, tmp_path / "w")
+    h.go(live_sessions=lambda: [])
+    assert len(h.resume.requests) == 1
+    h.find.size = 1024 * 1024
+    h.rows = []
+    _touch(transcript, 60 * 24 * 400)  # past duplicates.max_age_days: no match
+    h.source.tasks = [_task(comment="2030-01-07T09:00:00.000000Z")]
+    held = lambda: [_live("repo-b/claude-2", SESSION_2, repo_path=str(work))]
+    report = h.go(live_sessions=held)
+    assert h.spawn.requests == [] and len(h.resume.requests) == 1
+    (decision,) = report.decisions
+    assert decision.result == "skipped"
+    assert "may still hold it" in decision.reason and "not started" in decision.reason
 
 
 def test_worktree_cleanup_leaves_the_owners_folder_alone(h, tmp_path):

@@ -3,6 +3,23 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
+## Unreleased
+
+### Fixed
+
+- A Claude Code session that changes conversation without restarting
+  (`/resume`, `/clear`) kept its old session id on the bus, so dispatch could
+  take the conversation in use for an ended one and reopen it in a second
+  window. The prompt and stop hooks (and session start, where the wake
+  watcher runs) now record the new id for the session (`session rekey` in the
+  audit log) and the session keeps its address. The address reservation
+  follows the id: a conversation the process left gets a new number when it
+  is resumed in a new process.
+- Dispatch no longer reopens an ended session of yours while a running
+  session of the same client works in the same folder. The dispatcher is
+  asked or you get the `existing work found` alert, and a candidate lists
+  such a session as `possibly running session`.
+
 ## 0.8.2
 
 Dispatch no longer starts a second session for a task you already work on:

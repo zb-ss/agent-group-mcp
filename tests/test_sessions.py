@@ -270,12 +270,12 @@ def test_a_hook_ignores_sessions_that_ended(registry, fake_procs):
     assert registry.for_hook(CLAUDE, session_key=None, ancestry=[me, terminal]) is None
 
 
-def _hook(storage, monkeypatch, ancestry, *, stop=False):
+def _hook(storage, monkeypatch, ancestry, *, stop=False, payload=None):
     monkeypatch.setenv("AGENT_BUS_NAME", CLAUDE)
     monkeypatch.setattr(procs, "ancestry", lambda pid=None: ancestry)
     out = io.StringIO()
     run = run_hook_stop if stop else run_hook_user_prompt
-    run(storage=storage, stdin=io.StringIO("{}"), stdout=out, client="claude")
+    run(storage=storage, stdin=io.StringIO(json.dumps(payload or {})), stdout=out, client="claude")
     return out.getvalue()
 
 
@@ -1064,3 +1064,241 @@ def test_set_session_rejects_bad_links_and_writes_nothing(storage, fake_procs, b
     row = storage.get_agent(name)
     assert row is not None and row.link_list == good and row.topic is None
     assert storage.get_agent("shared/claude-other") is None
+
+
+# ----------------------------- following a conversation switch ---------------
+
+KEY_A = "00000001-0000-4000-8000-000000000001"
+KEY_B = "00000002-0000-4000-8000-000000000002"
+KEY_C = "00000003-0000-4000-8000-000000000003"
+KEY_BEFORE = "00000004-0000-4000-8000-000000000004"
+KEY_AFTER = "00000005-0000-4000-8000-000000000005"
+KEY_NEW = "00000006-0000-4000-8000-000000000006"
+KEY_OLD = "00000007-0000-4000-8000-000000000007"
+
+
+def _rekeys():
+    from agent_bus import audit
+
+    return [
+        r for r in audit.tail(500)
+        if r["op"] == "session" and r["body_preview"].startswith("session rekey:")
+    ]
+
+
+def _keys(registry):
+    return {r.session_key for r in registry.live(CLAUDE)}
+
+
+def test_a_switch_moves_the_session_to_the_new_id(registry, fake_procs):
+    name, _, client = _start(registry, fake_procs, key=KEY_BEFORE)
+    ancestry = [fake_procs.proc("sh"), client]
+
+    assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=ancestry) == name
+    (row,) = registry.live(CLAUDE)
+    assert (row.session_key, row.name) == (KEY_AFTER, name)
+    assert len(_rekeys()) == 1
+    assert KEY_AFTER not in _rekeys()[0]["body_preview"]
+
+    assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=ancestry) is None
+    assert len(_rekeys()) == 1
+
+
+def test_a_session_without_an_id_gets_one(registry, fake_procs):
+    name, _, client = _start(registry, fake_procs, key=None)
+    assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=[client]) == name
+    assert _keys(registry) == {KEY_AFTER}
+
+
+def test_an_id_another_running_session_holds_is_left_alone(registry, fake_procs):
+    _start(registry, fake_procs, key=KEY_A)
+    _, _, client_b = _start(registry, fake_procs, key=KEY_B)
+
+    assert registry.rekey(CLAUDE, KEY_A, ancestry=[client_b]) is None
+    assert _keys(registry) == {KEY_A, KEY_B}
+    assert _rekeys() == []
+
+
+def test_an_id_a_running_session_of_another_client_address_holds_is_left_alone(
+    registry, fake_procs
+):
+    _start(registry, fake_procs, "other/claude", key=KEY_A)
+    _, _, client = _start(registry, fake_procs, key=KEY_B)
+
+    assert registry.rekey(CLAUDE, KEY_A, ancestry=[client]) is None
+    assert _keys(registry) == {KEY_B}
+    assert {r.session_key for r in registry.live("other/claude")} == {KEY_A}
+    assert _rekeys() == []
+
+
+@pytest.mark.parametrize("bad", ["../x", "", "x" * 300, "zzzzzzzz-0000-4000-8000-000000000000"])
+def test_an_id_that_is_not_uuid_like_is_never_stored(registry, fake_procs, bad):
+    _, _, client = _start(registry, fake_procs, key=KEY_A)
+
+    assert registry.rekey(CLAUDE, bad, ancestry=[client]) is None
+    assert _keys(registry) == {KEY_A}
+    assert _rekeys() == []
+
+
+def test_an_id_an_ended_session_held_can_be_taken(registry, fake_procs):
+    _, server_a, client_a = _start(registry, fake_procs, key=KEY_A)
+    name_b, _, client_b = _start(registry, fake_procs, key=KEY_B)
+    fake_procs.kill(server_a, client_a)
+
+    assert registry.rekey(CLAUDE, KEY_A, ancestry=[client_b]) == name_b
+    assert _keys(registry) == {KEY_A}
+
+
+def test_a_hook_matched_by_its_id_alone_changes_nothing(registry, fake_procs):
+    _start(registry, fake_procs, key=KEY_A)
+    assert registry.rekey(CLAUDE, KEY_B, ancestry=[fake_procs.proc()]) is None
+    assert _keys(registry) == {KEY_A}
+    assert _rekeys() == []
+
+
+def test_servers_one_process_started_under_one_name_follow_together(registry, fake_procs):
+    daemon = fake_procs.proc()
+    first, *_ = _start(registry, fake_procs, client=daemon)
+    second, *_ = _start(registry, fake_procs, client=daemon)
+    assert first == second
+
+    assert registry.rekey(CLAUDE, KEY_NEW, ancestry=[daemon]) == first
+    rows = registry.live(CLAUDE)
+    assert len(rows) == 2 and {r.session_key for r in rows} == {KEY_NEW}
+
+
+def test_servers_of_one_process_under_two_names_are_left_alone(registry, fake_procs):
+    daemon = fake_procs.proc()
+    _start(registry, fake_procs, client=daemon, key=KEY_A)
+    _start(registry, fake_procs, client=daemon, key=KEY_B)
+
+    assert registry.rekey(CLAUDE, KEY_C, ancestry=[daemon]) is None
+    assert _keys(registry) == {KEY_A, KEY_B}
+
+
+def test_another_client_is_left_alone(registry, fake_procs):
+    _, _, client = _start(registry, fake_procs, address="shared/opencode")
+    assert registry.rekey("shared/opencode", "x", ancestry=[client]) is None
+    (row,) = registry.live("shared/opencode")
+    assert row.session_key is None
+
+
+def test_a_restarted_server_bringing_the_old_id_back_is_corrected_by_the_next_hook(
+    registry, fake_procs
+):
+    name, server, client = _start(registry, fake_procs, key=KEY_OLD)
+    assert registry.rekey(CLAUDE, KEY_NEW, ancestry=[client]) == name
+    fake_procs.kill(server)
+
+    again, *_ = _start(registry, fake_procs, client=client, key=KEY_OLD)
+    assert again == name
+    assert registry.rekey(CLAUDE, KEY_NEW, ancestry=[client]) == name
+    assert _keys(registry) == {KEY_NEW}
+
+
+def test_an_id_taken_after_the_look_is_left_alone(registry, fake_procs, monkeypatch):
+    _, _, client = _start(registry, fake_procs, key=KEY_B)
+    real_look = SessionRegistry._look
+    state = {"armed": True}
+
+    def look_then_lose_the_race(self, client_address):
+        result = real_look(self, client_address)
+        if client_address is None and state["armed"]:
+            state["armed"] = False
+            _start(registry, fake_procs, "other/claude", key=KEY_AFTER)
+        return result
+
+    monkeypatch.setattr(SessionRegistry, "_look", look_then_lose_the_race)
+    assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=[client]) is None
+    assert _keys(registry) == {KEY_B}
+    assert {r.session_key for r in registry.live("other/claude")} == {KEY_AFTER}
+    assert _rekeys() == []
+
+
+def test_the_conversation_a_process_left_gets_a_new_number_when_resumed_elsewhere(
+    registry, fake_procs
+):
+    name, server, client = _start(registry, fake_procs, key=KEY_OLD)
+    registry.rekey(CLAUDE, KEY_NEW, ancestry=[client])
+    fake_procs.kill(server, client)
+
+    left, *_ = _start(registry, fake_procs, key=KEY_OLD)
+    assert left != name
+    current, *_ = _start(registry, fake_procs, key=KEY_NEW)
+    assert current == name
+
+
+def test_tool_calls_and_a_rename_do_not_bring_the_old_id_back(storage, fake_procs):
+    mcp = _server(storage, fake_procs)
+    (row,) = SessionRegistry(storage).live(CLAUDE)
+    registry = SessionRegistry(storage)
+    assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=[row.client_process]) is not None
+
+    _call(mcp, "whoami", {})
+    _call(mcp, "set_session", {"label": "frontend"})
+    (row,) = registry.live(CLAUDE)
+    assert row.session_key == KEY_AFTER
+
+
+def _live_keys(registry):
+    return {r.name: r.session_key for r in registry.live(CLAUDE)}
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_a_hook_follows_the_client_to_another_conversation(
+    storage, registry, fake_procs, monkeypatch, stop
+):
+    name, _, client = _start(registry, fake_procs, key=KEY_BEFORE)
+    storage.upsert_agent("peer/codex", "/repo/peer")
+    storage.send_message(from_agent="peer/codex", to=name, body="after the switch")
+
+    out = _hook(storage, monkeypatch, [client], stop=stop, payload={"session_id": KEY_AFTER})
+    assert "after the switch" in out
+    assert _live_keys(registry) == {name: KEY_AFTER}
+
+
+def test_a_hook_without_an_id_changes_nothing(storage, registry, fake_procs, monkeypatch):
+    name, _, client = _start(registry, fake_procs, key=KEY_BEFORE)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", KEY_AFTER)
+    _hook(storage, monkeypatch, [client], payload={})
+    assert _live_keys(registry) == {name: KEY_BEFORE}
+
+
+def test_a_hook_from_another_process_changes_nothing(
+    storage, registry, fake_procs, monkeypatch
+):
+    name, *_ = _start(registry, fake_procs, key=KEY_BEFORE)
+    _hook(storage, monkeypatch, [fake_procs.proc()], payload={"session_id": KEY_AFTER})
+    assert _live_keys(registry) == {name: KEY_BEFORE}
+
+
+def test_a_hook_that_cannot_record_the_switch_still_delivers(
+    storage, registry, fake_procs, monkeypatch, capsys
+):
+    name, _, client = _start(registry, fake_procs, key=KEY_BEFORE)
+    storage.upsert_agent("peer/codex", "/repo/peer")
+    storage.send_message(from_agent="peer/codex", to=name, body="still here")
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(SessionRegistry, "rekey", locked)
+    out = _hook(storage, monkeypatch, [client], payload={"session_id": KEY_AFTER})
+    assert "still here" in out
+    assert "agent-bus hook: could not record" in capsys.readouterr().err
+
+
+def test_a_hook_whose_audit_write_fails_still_delivers(
+    storage, registry, fake_procs, monkeypatch, capsys
+):
+    name, _, client = _start(registry, fake_procs, key=KEY_BEFORE)
+    storage.upsert_agent("peer/codex", "/repo/peer")
+    storage.send_message(from_agent="peer/codex", to=name, body="still here")
+
+    def full_disk(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(SessionRegistry, "rekey", full_disk)
+    out = _hook(storage, monkeypatch, [client], payload={"session_id": KEY_AFTER})
+    assert "still here" in out
+    assert "agent-bus hook: could not record" in capsys.readouterr().err

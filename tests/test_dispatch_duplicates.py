@@ -326,6 +326,36 @@ def test_liveness_keys_and_keyless():
     assert found.keyless == frozenset({"claude"})
 
 
+def test_liveness_folders_and_runs_in(tmp_path):
+    work = tmp_path / "w"
+    work.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(work)
+    other = tmp_path / "o"
+    other.mkdir()
+
+    def row(name, key, address, path):
+        found = live_row(name, key, address)
+        if path is not None:
+            found.repo_path = str(path)
+        return found
+
+    found = dup.liveness([
+        row("repo-b/claude-1", SID, "repo-b/claude-1", work),
+        row("repo-b/claude-2", None, "repo-b/claude-2", other),
+        row("repo-b/codex-1", "t", "repo-b/codex-1", other),
+        row("repo-b/claude-3", SID2, "repo-b/claude-3", None),
+    ])
+    assert found.folders == {
+        "claude": frozenset({str(work.resolve()), str(other.resolve())}),
+        "codex": frozenset({str(other.resolve())}),
+    }
+    assert found.runs_in("claude", str(work)) and found.runs_in("claude", str(link))
+    assert not found.runs_in("codex", str(work))
+    assert not found.runs_in("claude", str(tmp_path / "none"))
+    assert not found.runs_in("claude", None) and not found.runs_in(None, str(work))
+
+
 def title_match(name=TITLE, sid=SID, where="d", at="2026-06-01T10:00:00.000000Z"):
     return dup.Match(dup.KIND_TITLE, name, where, at, client="claude", session_id=sid, path=f"/x/{sid}.jsonl")
 
@@ -408,6 +438,16 @@ def test_session_states():
     states = dup.session_states(found)
     assert states[title_match().key] == dup.STATE_LIVE
     assert states[title_match(name="o", sid=SID2).key] == dup.STATE_ENDED
+
+
+def test_session_states_possibly_running():
+    state = live((SID, "repo-b/claude-1"))
+    found = dup.targets([title_match(), title_match(name="o", sid=SID2)], liveness=state, exclude=frozenset())
+    other = title_match(name="o", sid=SID2).key
+    both = dup.session_states(found, {other, title_match().key})
+    assert both[other] == dup.STATE_POSSIBLY_RUNNING
+    assert both[title_match().key] == dup.STATE_LIVE
+    assert dup.session_states(found)[other] == dup.STATE_ENDED
 
 
 # scan, find, stored values -----------------------------------------------
