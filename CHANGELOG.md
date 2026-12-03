@@ -3,7 +3,11 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
-## Unreleased
+## 0.8.3
+
+Dispatch no longer reopens a conversation you are still working in after you
+switched to it with `/resume` or `/clear`, and `agent-bus --help` points to
+the commands under each command, such as `dispatch drafts`.
 
 ### Fixed
 
@@ -27,6 +31,14 @@ change behaviour, and each release says what to expect.
   incidents and decisions, which were hard to find from the top level.
   Every option and argument now has a description, including what each
   `dispatch decide --action` does.
+
+### Upgrading
+
+- No migration: `dispatch.db` and the bus database stay at the steps 0.8.2
+  left them at, and 0.8.2 still runs against them.
+- No config change, no re-wiring, no new dependencies. A session that is
+  running when you upgrade records its current conversation id at its next
+  prompt or stop hook.
 
 ## 0.8.2
 
