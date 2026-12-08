@@ -525,12 +525,19 @@ class SessionRegistry:
                     for r in self._rows(conn, None)
                 )
                 if not taken:
+                    # `session_key IS NOT ?`: the prompt or stop hook and the
+                    # wake watcher of one turn can race on the same switch;
+                    # the one that finds the id already stored changes and
+                    # audits nothing.
                     for row in stale:
                         changed += conn.execute(
                             "UPDATE sessions SET session_key = ? WHERE server_pid = ? "
                             "AND server_started = ? AND client_address = ? "
-                            "AND ended_at IS NULL",
-                            (session_key, row.server.pid, row.server.started, client_address),
+                            "AND ended_at IS NULL AND session_key IS NOT ?",
+                            (
+                                session_key, row.server.pid, row.server.started,
+                                client_address, session_key,
+                            ),
                         ).rowcount
                 conn.execute("COMMIT")
             except Exception:
