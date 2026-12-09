@@ -1104,6 +1104,26 @@ def test_a_switch_moves_the_session_to_the_new_id(registry, fake_procs):
     assert len(_rekeys()) == 1
 
 
+def test_two_hooks_racing_on_one_switch_audit_it_once(registry, fake_procs, monkeypatch):
+    # Both hook processes of one turn read the old id; the other one commits
+    # the switch first, then this one reaches its transaction.
+    name, _, client = _start(registry, fake_procs, key=KEY_BEFORE)
+    ancestry = [fake_procs.proc("sh"), client]
+    look = registry._look
+
+    def look_then_lose_the_race(*args, **kwargs):
+        seen = look(*args, **kwargs)
+        monkeypatch.setattr(registry, "_look", look)
+        assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=ancestry) == name
+        return seen
+
+    monkeypatch.setattr(registry, "_look", look_then_lose_the_race)
+
+    assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=ancestry) is None
+    assert _keys(registry) == {KEY_AFTER}
+    assert len(_rekeys()) == 1
+
+
 def test_a_session_without_an_id_gets_one(registry, fake_procs):
     name, _, client = _start(registry, fake_procs, key=None)
     assert registry.rekey(CLAUDE, KEY_AFTER, ancestry=[client]) == name

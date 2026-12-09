@@ -3,6 +3,14 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
+## Unreleased
+
+### Fixed
+
+- A conversation switch was written to the audit log twice when the hooks of
+  one turn recorded it at the same time. The second one now finds the new id
+  already stored and changes and logs nothing.
+
 ## 0.8.3
 
 Dispatch no longer reopens a conversation you are still working in after you
