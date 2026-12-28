@@ -139,8 +139,12 @@ def test_fire_wake_passes_env_and_stdin(bus_paths, tmp_path):
         message_id="msg-1",
     )
     assert fired is True
-    assert _wait_for(marker)
-    content = marker.read_text(encoding="utf-8")
+    # the shell creates the file before `cat` has written the payload to it
+    deadline = time.monotonic() + 5
+    content = ""
+    while not content.rstrip().endswith("}") and time.monotonic() < deadline:
+        time.sleep(0.02)
+        content = marker.read_text(encoding="utf-8") if marker.exists() else ""
     assert "from=beta" in content
     assert "to=alpha" in content
     assert "thread=thread-xyz" in content
