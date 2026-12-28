@@ -225,6 +225,22 @@ def test_the_watcher_ends_when_its_client_exits(alpha, monkeypatch):
     assert fake.sleeps == 2
 
 
+def test_the_client_is_not_probed_with_a_signal_off_posix(monkeypatch):
+    """Signal 0 is Ctrl+C on Windows: probing there would interrupt the client."""
+    client = Proc(4242, "Mon Jan  1 00:00:00 2026", "claude")
+    sent: list = []
+
+    # `watch.os` is the real os module, and pathlib cannot build a path
+    # while os.name is "nt" here: nothing but the call goes in this block
+    with monkeypatch.context() as patched:
+        patched.setattr("agent_bus.watch.os.kill", lambda pid, sig: sent.append((pid, sig)))
+        patched.setattr("agent_bus.watch.os.name", "nt")
+        running = watch._owner_running(client)
+
+    assert running is True
+    assert sent == []
+
+
 def test_a_reused_pid_counts_as_the_client_gone(alpha, monkeypatch):
     client = Proc(4242, "Mon Jan  1 00:00:00 2026", "claude")
     monkeypatch.setattr(procs, "ancestry", lambda pid=None: [client])

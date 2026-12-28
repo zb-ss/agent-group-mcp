@@ -3,6 +3,22 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
+## Unreleased
+
+`agent-bus serve` starts on a system without SIGHUP.
+
+### Fixed
+
+- `agent-bus serve` failed at start on Windows because it asked for a signal
+  Windows does not have (issue #33). It now installs only the stop signals
+  the platform has. The wake watcher no longer checks its client with signal
+  0 there, which Windows delivers as Ctrl+C. Windows is still not a supported
+  platform: only the server start and that probe changed.
+
+### Upgrading
+
+- No migration, no config change, no new dependencies.
+
 ## 0.8.4
 
 A conversation switch is written to the audit log once.
