@@ -5,7 +5,9 @@ change behaviour, and each release says what to expect.
 
 ## Unreleased
 
-`agent-bus serve` starts on a system without SIGHUP.
+`agent-bus serve` starts on a system without SIGHUP, idle opencode sessions
+stay wakeable past the watch time, and agy sessions are wakeable again after
+a restart.
 
 ### Fixed
 
@@ -14,9 +16,27 @@ change behaviour, and each release says what to expect.
   the platform has. The wake watcher no longer checks its client with signal
   0 there, which Windows delivers as Ctrl+C. Windows is still not a supported
   platform: only the server start and that probe changed.
+- opencode: an idle session was no longer woken once its watcher had waited
+  `AGENT_BUS_WATCH_HOURS` (24 by default), until its next turn. The plugin
+  now starts a new watcher when one runs out its time and the session is
+  still idle. A watcher that ends early (native wake off, a `wake.json`
+  entry, an error) is not started again.
+- agy: a conversation continued after agy was restarted could not be woken,
+  because the agent had been told never to run `agent-bus wake-register`
+  again and declined the repeated request, so every send reported
+  `unregistered`. The request after a restart now says that agy restarted
+  and the earlier registration no longer applies, and the first request and
+  the command's own output no longer forbid running it again. A second agy
+  process on a conversation that is still open in a running one is not asked
+  and does not replace its registration.
+- A push to a Codex or agy session, or a `wake.json` command, no longer
+  leaves a defunct process behind under a long-running `agent-bus serve`.
 
 ### Upgrading
 
+- Re-run `agent-bus init` in every repo wired for opencode: the fix is in the
+  generated plugin, and an existing plugin keeps the old behaviour until it
+  is rewritten.
 - No migration, no config change, no new dependencies.
 
 ## 0.8.4

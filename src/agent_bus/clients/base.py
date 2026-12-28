@@ -78,11 +78,14 @@ class PushRegistration:
     runs, not to its hooks or MCP servers. A hook asks the agent (`request`,
     with `{command}` standing for the command to run) to run `agent-bus
     wake-register`, which reads them with `from_env` and keeps them; a
-    sender passes them to the push command's environment with `to_env`."""
+    sender passes them to the push command's environment with `to_env`.
+    `request_again` is the text for a conversation whose earlier client
+    process has ended, also with `{command}`."""
 
     from_env: Callable[[Mapping[str, str]], PushCredentials | None]
     to_env: Callable[[PushCredentials], dict[str, str]]
     request: str
+    request_again: str
 
 
 # --------------------------- wiring (agent-bus init) ---------------------

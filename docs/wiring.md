@@ -76,8 +76,9 @@ What differs per client:
   .agents/plugins/agent-bus`. A sender wakes an idle session with `agy
   agentapi send-message`, which needs credentials agy gives only to the
   commands its agent runs; so the first model call of each session asks
-  the agent to run `agent-bus wake-register` once, and agy asks you to
-  allow that command — allow it always, and it stops asking.
+  the agent to run `agent-bus wake-register` once, and again after agy
+  restarts, and agy asks you to allow that command — allow it always, and
+  it stops asking.
 - **opencode** — has no shell hooks; a small generated plugin runs the two
   hook commands. It adds pending mail to the system prompt before each
   model request (repeating it for the rest of the turn, since that
@@ -89,7 +90,8 @@ What differs per client:
   may change between opencode releases, and a `.opencode/opencode.json`
   containing comments cannot be merged and is skipped. When a session goes
   idle with nothing to act on, the plugin starts `hook-watch` for it and
-  starts a turn when mail arrives; mail the watcher took just as the
+  starts a turn when mail arrives; a watcher that runs out its time is
+  replaced while the session stays idle. Mail the watcher took just as the
   session turned busy is handed over when it is next idle.
 
 Everything `init` writes contains absolute paths for this machine — add the

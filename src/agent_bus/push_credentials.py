@@ -16,7 +16,10 @@ A conversation resumed in a new process has a new API and a new token, so
 a record from another process is of no use (`for_route`), and one whose
 process has ended is deleted. A record also notes that the agent was asked
 to register, so that it is asked once per conversation and process rather
-than before every model call.
+than before every model call. A conversation that was asked in a process
+that has ended since is asked again with a different text, because the
+client may still hold the first one. A record owned by a process that is
+still running is not replaced by the automatic request of another one.
 """
 
 from __future__ import annotations
@@ -36,6 +39,12 @@ from .routes import Route
 DIR_NAME = "push-credentials"
 DIR_MODE = 0o700
 FILE_MODE = 0o600
+
+# What `request_once` asks for: the first request of a conversation, or one
+# for a conversation that was asked before, in a client process that has
+# ended since.
+ASK_FIRST = "first"
+ASK_AGAIN = "again"
 
 
 def store_dir() -> Path:
@@ -134,17 +143,28 @@ def _prune() -> None:
             path.unlink(missing_ok=True)
 
 
-def request_once(thread: str, owner: Proc | None) -> bool:
+def request_once(thread: str, owner: Proc | None) -> str | None:
     """Whether to ask the agent of session `thread`, running in client
-    process `owner`, to register now: true the first time for that
-    conversation and process, which is then noted. Raises OSError when
-    that cannot be noted."""
+    process `owner`, to register now, and how: at most once per
+    conversation and client process, which is then noted.
+
+    ASK_FIRST for a conversation with no record (never asked, or its record
+    was deleted) or one asked in a process that could not be told, ASK_AGAIN
+    for one asked in another client process that has ended, None for no
+    request. A record owned by another process that
+    is still running is not replaced, so what it registered stands; an
+    unreadable process table reads as running (see `procs.gone`). Raises
+    OSError when the request cannot be noted."""
     record = _load(_path(thread))
-    if record is not None and record.owner == owner and record.asked:
-        return False
+    if record is not None:
+        if record.owner == owner and record.asked:
+            return None
+        if record.owner is not None and record.owner != owner and not procs.gone([record.owner]):
+            return None
     _save(thread, _Record(owner=owner, asked=True))
     _prune()
-    return True
+    restarted = record is not None and record.owner is not None and record.owner != owner
+    return ASK_AGAIN if restarted else ASK_FIRST
 
 
 def register(thread: str, owner: Proc | None, endpoint: str, secret: str) -> None:

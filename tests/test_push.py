@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
-from agent_bus import audit, procs, wake
+from agent_bus import audit, procs, push, wake
 from agent_bus.clients import codex
 from agent_bus.hooks import run_hook_stop, run_hook_user_prompt
 from agent_bus.routes import DRIVER_PUSH, STATE_BUSY, STATE_IDLE, STATE_PUSHED, WakeRoutes
@@ -185,6 +186,46 @@ def test_a_command_that_cannot_start_is_audited_and_retried(codex_session, monke
     (row,) = _wake_rows()
     assert row["wake_status"].startswith("fired:ERR:")
     assert _route(store).state == STATE_IDLE  # so the next message tries again
+
+
+def test_the_push_command_is_reaped_when_it_ends(codex_session, monkeypatch):
+    store = codex_session["store"]
+    real = subprocess.Popen
+    started = []
+
+    def recording(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(push.subprocess, "Popen", recording)
+    _hook(store, stop=True)
+
+    store.send_message(from_agent="peer/claude", to=CODEX, body="wake up")
+
+    (proc,) = started
+    # no poll()/wait() here: only the reaper may set the return code
+    deadline = time.monotonic() + 5
+    while proc.returncode is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert proc.returncode == 0
+
+
+def test_a_send_does_not_wait_for_the_push_command(codex_session, monkeypatch, tmp_path):
+    store = codex_session["store"]
+    slow = tmp_path / "codex-slow"
+    slow.write_text("#!/bin/sh\nsleep 2\n")
+    slow.chmod(0o755)
+    monkeypatch.setenv("AGENT_BUS_CODEX_BIN", str(slow))
+    _hook(store, stop=True)
+
+    began = time.monotonic()
+    store.send_message(from_agent="peer/claude", to=CODEX, body="no waiting")
+    elapsed = time.monotonic() - began
+
+    assert elapsed < 1.5, f"send_message waited {elapsed:.1f}s for the push command"
+    (row,) = _wake_rows()
+    assert row["wake_status"] == "fired:OK"
 
 
 def test_past_the_hourly_limit_the_session_is_not_pushed_to(codex_session, monkeypatch):

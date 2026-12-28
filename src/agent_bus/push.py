@@ -16,7 +16,8 @@ never its arguments, which other users of the machine can see.
 
 A queued turn whose command failed after it started is not noticed here;
 the session then stays marked as pushed to, and is not pushed to again
-until its next hook — exactly when it is next active.
+until its next hook — exactly when it is next active. The command's exit
+status is collected in the background (`wake.reap`) and still not looked at.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING
 
 from . import audit, clients, push_credentials
 from .routes import DRIVER_PUSH, Route
+from .wake import reap
 
 if TYPE_CHECKING:  # routes are built over storage, which calls this module
     from .routes import WakeRoutes
@@ -63,7 +65,7 @@ def push_wake(
         route.client, thread=route.route_key, executable=route.command
     )
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             argv,
             env=env or None,
             stdin=subprocess.DEVNULL,
@@ -75,6 +77,7 @@ def push_wake(
     except (OSError, ValueError) as e:
         routes.put_back(route)
         return False, f"fired:ERR:{type(e).__name__}"
+    reap(proc)
     routes.record_wake(route.address, DRIVER_PUSH)
     return True, "fired:OK"
 
