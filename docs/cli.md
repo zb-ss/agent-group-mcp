@@ -145,7 +145,7 @@ it stays readable while still being scriptable via `--json`.
 | `AGENT_BUS_BIN`                   | `init`             | The `agent-bus` path to write into configs (same as `--bin-path`).                       |
 | `AGENT_BUS_NATIVE_WAKE`           | `init`, wake paths | `0` turns native wake off: no wake hooks from `init`, and existing ones stand down. Default on. |
 | `AGENT_BUS_WATCH_POLL_SECONDS`    | `hook-watch`       | How often a watcher looks for mail. Default `2`.                                         |
-| `AGENT_BUS_WATCH_HOURS`           | `init`             | How long each watcher waits before giving up. Default `24`.                              |
+| `AGENT_BUS_WATCH_HOURS`           | `init`             | How long each watcher waits before giving up (Claude Code) or being replaced by a new one (opencode). Default `24`. |
 | `AGENT_BUS_WAKES_PER_HOUR`        | wake paths         | Native wakes allowed per agent per hour. Default `20`, `0` removes the limit.            |
 | `AGENT_BUS_CLAUDE_BIN`            | `init`             | The Claude Code executable asked for its version. Default `claude`.                      |
 | `AGENT_BUS_CLIENT_VERSION_TIMEOUT`| `init`             | Seconds to wait for that answer. Default `10`.                                           |

@@ -14,7 +14,7 @@ default, or through a shell command you configure in `wake.json`.
 | Claude Code     | A background hook (`asyncRewake`) runs `agent-bus hook-watch` when a session starts and after every turn. It polls the bus; when mail arrives it takes it from the inbox and exits, and Claude Code starts a turn with the mail. Interactive sessions only — see below. | `AGENT_BUS_WATCH_POLL_SECONDS` (2 s) at most |
 | Codex           | The sender runs `codex queue --thread <id>` for the recipient's session. Codex starts a turn with a short notice, and its prompt hook adds the mail as on any turn.                                     | up to ~10 s: Codex checks its queue every 10 s |
 | opencode        | The generated plugin runs `hook-watch` for a session when it goes idle, and starts a turn with what it finds.                                                                                            | 2 s at most                   |
-| Antigravity CLI | The sender runs `agy agentapi send-message <conversation id>` for the recipient's session, which starts a turn with a short notice; the PreInvocation hook adds the mail. The session's agent must have run `agent-bus wake-register` once — see below. | under a second                |
+| Antigravity CLI | The sender runs `agy agentapi send-message <conversation id>` for the recipient's session, which starts a turn with a short notice; the PreInvocation hook adds the mail. The session's agent must have run `agent-bus wake-register` once per `agy` process — see below. | under a second                |
 
 - **Mail that arrives mid-turn** reaches Claude Code inside the running
   turn, and agy at its next model call. Codex and opencode see it when
@@ -30,10 +30,14 @@ default, or through a shell command you configure in `wake.json`.
   hook in the foreground, so there it exits at once; sessions inside an IDE
   or the desktop app are not woken either.
 - **One watcher per session.** Each turn starts a new one and the older
-  one stops. A watcher stops when its client exits, and gives up after
-  `AGENT_BUS_WATCH_HOURS` (24): a session idle for longer is not woken
-  until its next turn. That limit is written into the client's config, so
-  a change takes effect on the next `agent-bus init`.
+  one stops. A watcher stops when its client exits, and waits at most
+  `AGENT_BUS_WATCH_HOURS` (24). In Claude Code it then gives up: a
+  session idle for longer is not woken until its next turn. The opencode
+  plugin instead starts a new watcher when one runs out its time, so an
+  idle opencode session stays reachable for as long as opencode runs; this
+  needs a plugin written by this version's `agent-bus init`. The limit is
+  written into the client's config, so a change takes effect on the next
+  `agent-bus init`.
 - **Codex** is queued to only while its process is running and the session
   is idle, and only once until that queued turn has started. The sender
   runs the Codex executable the session's hooks recorded, which works
@@ -41,10 +45,16 @@ default, or through a shell command you configure in `wake.json`.
   names another one.
 - **Antigravity CLI** guards the API that starts a turn with a token, and
   gives it only to the commands its agent runs — not to hooks or MCP
-  servers. So the first model call of each session (and of a conversation
-  resumed in a new `agy` process) asks the agent to run `agent-bus
-  wake-register --client agy` once; agy asks you to allow that command,
-  and choosing to always allow it stops the question for good. The token
+  servers. So the agent is asked to run `agent-bus wake-register --client
+  agy` once per conversation and `agy` process, at the first model call. A
+  conversation resumed in a new `agy` process is asked again, with a
+  message saying that agy restarted and the earlier registration no longer
+  applies. agy asks you to allow that command, and choosing to always
+  allow it stops the question for good. When the same conversation is open
+  in two running `agy` processes, the one that registered first keeps the
+  registration and the other is not asked; mail then wakes the
+  conversation only while the registered process ran the conversation's
+  last hook, otherwise the audit says `unregistered`. The token
   lets whoever holds it drive that session, so it is kept apart from the
   bus database, in `push-credentials/` beside it (a directory only you
   can open, one file per session readable only by you), passed to `agy`

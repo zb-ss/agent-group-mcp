@@ -188,8 +188,9 @@ it alone and says so; approve the server in Claude Code yourself.
 when asked. The workspace plugin loads immediately after that; no restart
 needed.
 
-To be woken by mail while idle, each agy session registers once: at its
-first model call the agent is asked to run `agent-bus wake-register
+To be woken by mail while idle, each agy session registers once per agy
+process: at its first model call, and again at the first model call after
+agy is restarted, the agent is asked to run `agent-bus wake-register
 --client agy`, and agy asks the user to allow that command. Tell the user
 to pick the option that always allows it and saves it to `settings.json`;
 the command is the same in every repository, so agy then stops asking on
@@ -672,7 +673,7 @@ agent-bus dispatch status
 | Every turn is held open quoting an error | An unusable binary — only possible with hand-written hooks | Re-run `init`, which appends `\|\| true` so a broken binary is silent |
 | An idle Claude Code session is not woken by mail | Claude Code older than 2.1.290 when `init` ran (see its note), a session that is not an interactive terminal one (`claude -p`, the SDK, an IDE), a `wake.json` entry for the agent, `AGENT_BUS_NATIVE_WAKE=0`, the hourly limit, or the session idle for longer than `AGENT_BUS_WATCH_HOURS` | Upgrade Claude Code and re-run `init`; check `agent-bus tail` for `rate-limited` |
 | An idle Codex session is not woken | It has not had a turn since its hooks were approved, its turn was interrupted with Esc, or `codex` cannot be run by the sender | Send it one prompt; set `AGENT_BUS_CODEX_BIN`; check `agent-bus tail` for `fired:ERR` |
-| An idle agy session is not woken | Its agent has not run `agent-bus wake-register` (the user declined, or refused the permission), an agy whose `agentapi` has no `send-message`, a `wake.json` entry for the agent, `AGENT_BUS_NATIVE_WAKE=0`, or the hourly limit | Check `agent-bus tail` for `unregistered`; ask the agent to run `agent-bus wake-register --client agy` and allow it; set `AGENT_BUS_AGY_BIN` if the sender cannot run `agy` |
+| An idle agy session is not woken | Its agent has not run `agent-bus wake-register` (the user declined, or refused the permission), the same conversation is still registered to an earlier `agy` that is running (an old window left open), an agy whose `agentapi` has no `send-message`, a `wake.json` entry for the agent, `AGENT_BUS_NATIVE_WAKE=0`, or the hourly limit | Check `agent-bus tail` for `unregistered`; ask the agent to run `agent-bus wake-register --client agy` and allow it, which also moves the registration from an earlier `agy`; close that one; set `AGENT_BUS_AGY_BIN` if the sender cannot run `agy` |
 | `spawn` says tmux was not found | tmux is not installed or not on `PATH` | Install tmux, or set `spawn.tmux_bin`; spawn printed the command to run by hand |
 | A spawned worktree session lacks the project memory | Memory lives outside the repo, per folder | Claude links it by default through `spawn.clients.claude.worktree_links` (source `~/.claude/projects/{clone_key}/memory`, target `~/.claude/projects/{work_dir_key}/memory`); the source must exist. Set the list to `[]` in `config.json` to switch it off |
 | A spawned session stays `starting`, then disappears | The repo is not wired for that client, or the worktree lacks the wiring; or the client is waiting on a folder-trust or MCP-approval prompt: it shows `starting`, then `ended` after `spawn.startup_grace_seconds`, and becomes live again once it joins | Run `agent-bus init` for the repo and client (for Claude Code this also approves the server). In a worktree, untracked wiring files are linked in, and for Claude Code spawn writes a worktree-local `.claude/settings.local.json` (server approval, plus the hooks when the committed `.claude/settings.json` lacks them); other tracked wiring files keep their committed copy and spawn prints a note naming them. Answer a folder-trust prompt in the tmux window (Antigravity CLI asks in a new folder unless `worktree_trust` is on; Claude Code and Codex do not inside `<clone>/.worktrees`), or raise `spawn.startup_grace_seconds` in `config.json` |
