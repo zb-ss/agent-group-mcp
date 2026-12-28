@@ -132,11 +132,13 @@ DEFAULT_WATCH_HOURS = 24.0
 
 
 def watch_hours() -> float:
-    """How long one watcher waits before giving up. An agent idle for
-    longer than this is not woken until its next turn starts a new
-    watcher. Written into the client's config by `init` (Claude Code
-    kills a background hook at its configured timeout), so a change
-    takes effect on the next `init`."""
+    """How long one watcher waits before giving up. A Claude Code agent
+    idle for longer than this is not woken until its next turn starts a
+    new watcher. The opencode plugin starts a new watcher when one runs
+    out, so there the limit only bounds a single watcher process. Written
+    into the client's config by `init` (Claude Code kills a background
+    hook at its configured timeout), so a change takes effect on the next
+    `init`."""
     raw = os.environ.get(WATCH_HOURS_ENV)
     if raw is None or not raw.strip():
         return DEFAULT_WATCH_HOURS

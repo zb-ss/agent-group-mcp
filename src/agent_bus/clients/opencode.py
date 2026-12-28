@@ -13,8 +13,11 @@ hook commands are driven by a small generated plugin instead:
     follow-up turn with it;
   * otherwise the idle session gets a watcher, `hook-watch`, which waits
     in the background for mail and, when some arrives, hands it back for
-    the plugin to start a turn with. A session that turns busy loses its
-    watcher: the first two hooks see to its mail until it is idle again.
+    the plugin to start a turn with. An idle session keeps a watcher for
+    as long as it is idle: one that runs out its time is replaced. A
+    session that turns busy or is deleted loses its watcher: the first two
+    hooks see to a busy one's mail until it is idle again. A watcher that
+    ends early is not started again until the session is next idle.
 
 The hook commands themselves speak the standard dialect; the plugin is the
 only thing that reads their output. Every call is bounded by a timeout: a
@@ -41,7 +44,8 @@ import { spawn } from "node:child_process";
 
 const BIN = __BIN__;
 const NAME = __NAME__;
-// How long a watcher waits for mail; 0 when native wake was turned off.
+// How long one watcher waits for mail before the plugin replaces it; 0 when
+// native wake was turned off.
 const WATCH_SECONDS = __WATCH_SECONDS__;
 // What a watcher exits with when it found mail.
 const WAKE_EXIT = __WAKE_EXIT__;
@@ -142,6 +146,9 @@ export const AgentBus = async ({ client, $, directory }) => {
     if (!WATCH_SECONDS) return;
     stopWatching(sessionID);
     let child;
+    // a clock that only moves forward: a corrected wall clock must not make
+    // a full wait look short
+    const started = performance.now();
     try {
       child = spawn(BIN, ["hook-watch", "--client", "opencode", "--max-seconds", String(WATCH_SECONDS)], {
         cwd: directory,
@@ -159,8 +166,18 @@ export const AgentBus = async ({ client, $, directory }) => {
       if (watchers.get(sessionID) === child) watchers.delete(sessionID);
     });
     child.on("close", (code) => {
-      if (watchers.get(sessionID) === child) watchers.delete(sessionID);
-      if (code === WAKE_EXIT && mail.trim()) deliver(sessionID, mail.trim());
+      const current = watchers.get(sessionID) === child;
+      if (current) watchers.delete(sessionID);
+      if (code === WAKE_EXIT && mail.trim()) {
+        deliver(sessionID, mail.trim());
+        return;
+      }
+      // A watcher that waited out its time found no mail, and its session is
+      // still idle (one that turned busy or was deleted is no longer the
+      // current watcher): it gets the next one. A watcher that ended sooner
+      // was told to stand down or failed, and a new one would only end again.
+      const waitedOut = performance.now() - started >= WATCH_SECONDS * 1000;
+      if (current && code === 0 && waitedOut) watch(sessionID);
     });
     child.stdin.end(JSON.stringify({ session_id: sessionID, cwd: directory }));
   };
@@ -249,7 +266,8 @@ def render_plugin(*, name: str, bin_path: str, watch_seconds: int = 0) -> str:
 
 
 def watch_seconds() -> int:
-    """How long each watcher waits; 0 when native wake is turned off."""
+    """How long each watcher waits before it is replaced; 0 when native wake
+    is turned off."""
     if not settings.native_wake_enabled():
         return 0
     return max(1, int(settings.watch_hours() * 3600))

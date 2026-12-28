@@ -326,7 +326,7 @@ const client = { session: {
 const hooks = await AgentBus({ client, $, directory: process.cwd() });
 await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } });
 const scenario = process.argv[2];
-if (scenario === "busy-then-idle") {
+if (scenario !== "idle") {
   // let the watcher get going (and set up its trap) before the turn starts
   await new Promise((resolve) => setTimeout(resolve, 300));
 }
@@ -389,18 +389,68 @@ def test_an_idle_session_is_woken_with_the_mail_its_watcher_found(tmp_path):
     ]
 
 
+def _starts(tmp_path: Path) -> int:
+    """How often a fake watcher that logs to `starts` was started."""
+    return len((tmp_path / "starts").read_text().splitlines())
+
+
 @needs_node
 def test_a_watcher_that_found_nothing_starts_no_turn(tmp_path):
-    out = _drive_watcher(tmp_path, watcher="exit 0", wait_ms=1000)
+    out = _drive_watcher(tmp_path, watcher="echo start >> starts\nexit 0", wait_ms=1000)
     assert out["prompts"] == []
+    assert _starts(tmp_path) == 1, "a watcher that ended at once was restarted"
 
 
 @needs_node
 def test_an_old_agent_bus_without_hook_watch_starts_no_turn(tmp_path):
     out = _drive_watcher(
-        tmp_path, watcher="echo 'usage: agent-bus ...' >&2\nexit 2", wait_ms=1000
+        tmp_path, wait_ms=1000,
+        watcher="echo start >> starts\necho 'usage: agent-bus ...' >&2\nexit 2",
     )
     assert out["prompts"] == []
+    assert _starts(tmp_path) == 1
+
+
+@needs_node
+def test_a_watcher_that_ran_out_its_time_is_replaced_while_the_session_is_idle(tmp_path):
+    out = _drive_watcher(
+        tmp_path, watch_seconds=1, wait_ms=6000,
+        watcher=(
+            "echo start >> starts\n"
+            'if [ "$(wc -l < starts)" -ge 2 ]; then echo \'late mail\' >&2; exit 10; fi\n'
+            "sleep 1\n"
+            "exit 0"
+        ),
+    )
+    assert out["prompts"] == [{
+        "via": "promptAsync",
+        "path": {"id": "s1"},
+        "body": {"parts": [{"type": "text", "text": "late mail"}]},
+    }]
+    assert _starts(tmp_path) == 2
+
+
+@needs_node
+def test_a_watcher_that_failed_after_its_time_is_not_replaced(tmp_path):
+    out = _drive_watcher(
+        tmp_path, watch_seconds=1, wait_ms=2500,
+        watcher="echo start >> starts\nsleep 1\nexit 3",
+    )
+    assert out["prompts"] == []
+    assert _starts(tmp_path) == 1
+
+
+@needs_node
+@pytest.mark.parametrize("scenario", ["busy", "deleted"])
+def test_a_watcher_outlived_by_its_session_is_not_replaced(tmp_path, scenario):
+    """It ignores the kill and runs out its time, but the session turned busy
+    or was deleted, so it is no longer the current watcher."""
+    out = _drive_watcher(
+        tmp_path, scenario=scenario, watch_seconds=1, wait_ms=2500,
+        watcher="trap '' TERM\necho start >> starts\nsleep 1\nexit 0",
+    )
+    assert out["prompts"] == []
+    assert _starts(tmp_path) == 1
 
 
 @needs_node
