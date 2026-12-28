@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -340,6 +341,45 @@ def test_a_wake_command_that_ignores_stdin_does_not_stall_the_sender(
 
     assert _wait_for(marker), "the wake command never started"
     assert elapsed < 5, f"send_message blocked for {elapsed:.1f}s on the wake child"
+
+
+def test_the_wake_command_is_reaped_when_it_ends(bus_paths, monkeypatch):
+    real = subprocess.Popen
+    started = []
+
+    def recording(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(wake.subprocess, "Popen", recording)
+    wake.save_wake_config({"beta": "cat > /dev/null"})
+
+    wake.fire_wake(
+        "beta", from_agent="alpha", to_agent="beta", body="hi",
+        thread_id="t", message_id="m",
+    )
+
+    (proc,) = started
+    # no poll()/wait() here: only the reaper may set the return code
+    deadline = time.monotonic() + 5
+    while proc.returncode is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert proc.returncode == 0
+
+
+def test_a_send_does_not_wait_for_the_wake_command(bus_paths):
+    wake.save_wake_config({"beta": "sleep 2"})
+
+    began = time.monotonic()
+    fired, status = wake.fire_wake(
+        "beta", from_agent="alpha", to_agent="beta", body="hi",
+        thread_id="t", message_id="m",
+    )
+    elapsed = time.monotonic() - began
+
+    assert (fired, status) == (True, "fired:OK")
+    assert elapsed < 1.5, f"fire_wake waited {elapsed:.1f}s for the wake command"
 
 
 def test_wake_command_never_sees_a_forged_dispatcher_mark(bus_paths, two_agents, tmp_path):

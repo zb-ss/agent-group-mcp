@@ -20,7 +20,8 @@ Design constraints:
     that agent. An entry keyed by a bare repo name covers every agent in
     that repo that has no entry of its own.
   - Latency-sensitive: subprocess.Popen returns immediately, so the
-    sender never blocks on the recipient's wake.
+    sender never blocks on the recipient's wake. The command's exit status
+    is collected in the background (`reap`), so it does not stay defunct.
 
 The wake command is invoked through `/bin/sh -c`, so any shell features
 work. The full message body goes on stdin as JSON; a 200-char preview
@@ -37,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -136,8 +138,9 @@ def fire_wake(
       - ``(False, "fired:ERR…")`` : Popen raised before launch
 
     Note: ``"fired:OK"`` only means the process was launched, not that
-    the wake command succeeded. Exit code is not awaited — that would
-    defeat the fire-and-forget contract. Callers can inspect the audit
+    the wake command succeeded. The send does not wait for the exit
+    code — that would defeat the fire-and-forget contract — and nothing
+    looks at it (`reap` only collects it). Callers can inspect the audit
     log to confirm wakes were attempted; debugging a wake command's
     output is the user's job (we redirect stdout/stderr to /dev/null
     on purpose so a slow or noisy wake never floods the MCP transport).
@@ -190,7 +193,19 @@ def fire_wake(
     # environment anyway, so a truncated body only costs a command that
     # bothers to read it a longer preview.
     _hand_over_payload(proc, payload)
+    reap(proc)  # only now: until here proc.stdin is this thread's
     return True, "fired:OK"
+
+
+def reap(proc: subprocess.Popen) -> None:
+    """Collect the command's exit status when it ends, so a long-lived
+    sender (the MCP server) is not left with a defunct child. On a thread of
+    its own, and a daemon one: a send never waits for the command, and
+    neither does a sender that is exiting."""
+    try:
+        threading.Thread(target=proc.wait, name="agent-bus-reap", daemon=True).start()
+    except RuntimeError:
+        pass  # no thread to spare: the child is left as before, the command did start
 
 
 def _hand_over_payload(proc: subprocess.Popen, payload: bytes) -> None:
