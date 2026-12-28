@@ -3,7 +3,7 @@
 Notable changes per release. This project is pre-1.0: minor versions may
 change behaviour, and each release says what to expect.
 
-## Unreleased
+## 0.8.5
 
 `agent-bus serve` starts on a system without SIGHUP, idle opencode sessions
 stay wakeable past the watch time, and agy sessions are wakeable again after
