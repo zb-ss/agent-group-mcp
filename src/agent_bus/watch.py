@@ -47,17 +47,25 @@ from .storage import Message, Storage
 
 # Telling whether the client is still the same process, and which address
 # its session has now, costs a `ps` call on macOS. Both are checked this
-# often rather than on every poll; between checks a signal-0 probe
-# catches a client that has exited. Bounds cost, not wake latency.
+# often rather than on every poll; between checks, on POSIX, a signal-0
+# probe catches a client that has exited. Bounds cost, not wake latency.
 RECHECK_SECONDS = 30.0
 # A session's MCP server may claim its address only after the session's
 # first hook has run. Until it has, the watcher listens at the client
 # address and looks for the session's own on every poll, for this long.
 SETTLE_SECONDS = 60.0
-# The signals a client sends its hooks when it exits or gives up on them.
-STOP_SIGNALS = tuple(
-    s for s in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)) if s
-)
+
+
+def stop_signals() -> tuple[signal.Signals, ...]:
+    """The signals a client sends its hooks and its MCP server when it
+    exits or gives up on them; looked up by name on each call because
+    Windows has no SIGHUP."""
+    return tuple(
+        s for s in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)) if s
+    )
+
+
+STOP_SIGNALS = stop_signals()
 
 WAKE_HEADER = "[agent-bus] {count} new message(s) from peers — handle them:"
 
@@ -196,8 +204,12 @@ def _is_session(name: str) -> bool:
 
 
 def _owner_running(owner: Proc | None) -> bool:
-    """Cheap probe between full checks: is the client's pid still there?"""
-    if owner is None:
+    """Cheap probe between full checks: is the client's pid still there?
+
+    Signal 0 only probes on POSIX. On Windows it is Ctrl+C and would
+    interrupt the client, so there the full check (`_still_ours`) alone
+    decides. Not knowing is never read as ended (as in `procs.gone`)."""
+    if owner is None or os.name != "posix":
         return True
     try:
         os.kill(owner.pid, 0)
