@@ -24,6 +24,7 @@ from . import audit, clients, identity, links as links_mod, procs, resolution, s
 from .procs import Proc
 from .sessions import SessionError, SessionRegistry
 from .storage import KIND_SESSION, REPORTED_STATES, Storage
+from .watch import stop_signals
 
 SPAWN_TOKEN_ENV = resolution.SPAWN_TOKEN_ENV
 
@@ -500,7 +501,7 @@ def main(client: str | None = None) -> None:  # pragma: no cover (entrypoint)
     # a client closing its session usually just closes our stdin, which
     # ends `run()`; a signal must end it the same way, so that the session
     # address is given up rather than left for the next server to clean up
-    for signum in (signal.SIGTERM, signal.SIGHUP):
+    for signum in stop_signals():
         signal.signal(signum, _exit_on_signal)
     try:
         build_mcp(me, store).run()  # stdio transport by default

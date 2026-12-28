@@ -5,11 +5,17 @@ change behaviour, and each release says what to expect.
 
 ## Unreleased
 
-Idle opencode sessions stay wakeable past the watch time, and agy sessions
-are wakeable again after a restart.
+`agent-bus serve` starts on a system without SIGHUP, idle opencode sessions
+stay wakeable past the watch time, and agy sessions are wakeable again after
+a restart.
 
 ### Fixed
 
+- `agent-bus serve` failed at start on Windows because it asked for a signal
+  Windows does not have (issue #33). It now installs only the stop signals
+  the platform has. The wake watcher no longer checks its client with signal
+  0 there, which Windows delivers as Ctrl+C. Windows is still not a supported
+  platform: only the server start and that probe changed.
 - opencode: an idle session was no longer woken once its watcher had waited
   `AGENT_BUS_WATCH_HOURS` (24 by default), until its next turn. The plugin
   now starts a new watcher when one runs out its time and the session is
