@@ -211,8 +211,8 @@ def _note_state(
 def _registration_request(turn: _Turn) -> str | None:
     """For a client that gives the credentials to wake a session only to
     its agent's commands (agy): what to ask the agent so that it registers
-    them — once per conversation and client process. Best-effort, like
-    `_note_route`."""
+    them — once per conversation and client process, with a different text
+    after a restart. Best-effort, like `_note_route`."""
     registration = clients.push_registration(turn.client)
     if registration is None or turn.ancestry is None or turn.name is None:
         return None
@@ -220,13 +220,16 @@ def _registration_request(turn: _Turn) -> str | None:
     if not thread:
         return None
     try:
-        if not push_credentials.request_once(thread, procs.client_of(turn.ancestry)):
+        asked = push_credentials.request_once(thread, procs.client_of(turn.ancestry))
+        if asked is None:
             return None
     except OSError as e:
         sys.stderr.write(f"agent-bus hook: could not ask for the wake registration: {e}\n")
         return None
     command = f"{shlex.quote(_own_command())} wake-register --client {turn.client}"
-    return registration.request.format(command=command)
+    again = asked == push_credentials.ASK_AGAIN
+    request = registration.request_again if again else registration.request
+    return request.format(command=command)
 
 
 def _own_command() -> str:
@@ -493,7 +496,8 @@ def run_wake_register(
         out.write(f"agent-bus: could not keep the wake registration: {e}\n")
         return 1
     out.write(
-        "agent-bus: registered for the rest of this conversation; do not run "
-        "this again. Nothing else to do; carry on.\n"
+        f"agent-bus: registered for as long as this {client} process runs. "
+        "Nothing else to do; carry on. Run this again only when a new agent-bus "
+        "request asks for it.\n"
     )
     return 0

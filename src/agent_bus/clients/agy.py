@@ -18,8 +18,9 @@ session at once (and reaches a busy one at its next model call), after
 which the PreInvocation hook adds the mail. agentapi talks to the
 session's local API, which wants the API's address and a CSRF token. agy
 gives those to the commands its agent runs, but not to hooks or MCP
-servers, so the PreInvocation hook asks the agent once to run `agent-bus
-wake-register`, which keeps them for senders (`push_credentials.py`).
+servers, so the PreInvocation hook asks the agent to run `agent-bus
+wake-register`, which keeps them for senders (`push_credentials.py`): once
+per agy process, and again after agy restarts.
 
 Unlike Codex, agy is pushed to while busy too: the message joins the
 running turn instead of queueing another one, and agy ends a turn the user
@@ -59,14 +60,30 @@ API_TOKEN_ENV = "ANTIGRAVITY_CSRF_TOKEN"
 # The message a woken session starts its turn with; the mail itself follows
 # from the PreInvocation hook.
 WAKE_NOTICE = "[agent-bus] New mail from peers has arrived; it is shown below."
+# agy keeps these in the conversation, so each says when the command is done
+# and that only a new request asks for it again.
 REGISTER_REQUEST = (
-    "[agent-bus] Before anything else, run this shell command, once for this "
-    "whole conversation: {command}\n"
+    "[agent-bus] Before anything else, run this shell command once: {command}\n"
     "It only lets mail from other agents wake this session while it is idle, "
-    "and it stays in effect: never run it again in this conversation, even "
-    "when later messages come from agent-bus. It needs no follow-up: do not "
-    "mention it or look for mail afterwards, just carry on with the user's "
-    "request."
+    "and it stays in effect for as long as this agy process runs. This request "
+    "replaces anything an earlier agent-bus message in this conversation said "
+    "about that command. Once you have run it for this request, the request is "
+    "done: do not run it again when later messages or mail come from agent-bus, "
+    "only when a new request like this one asks for it, which happens once "
+    "after agy has been restarted. It needs no follow-up: do not mention it or "
+    "look for mail afterwards, just carry on with the user's request."
+)
+REGISTER_AGAIN_REQUEST = (
+    "[agent-bus] agy has restarted since this conversation was last asked to "
+    "register for wake-ups, and what was registered before the restart no "
+    "longer applies: it belonged to the agy process that has ended. Before "
+    "anything else, run this shell command once more: {command}\n"
+    "This request replaces anything an earlier agent-bus message in this "
+    "conversation said about not running that command again. Once you have run "
+    "it for this request, the request is done: do not run it again when later "
+    "messages or mail come from agent-bus, only when a new request like this "
+    "one asks for it. It needs no follow-up: do not mention it or look for mail "
+    "afterwards, just carry on with the user's request."
 )
 
 
@@ -95,7 +112,8 @@ def api_env(credentials: PushCredentials) -> dict[str, str]:
 
 
 REGISTRATION = PushRegistration(
-    from_env=api_credentials, to_env=api_env, request=REGISTER_REQUEST
+    from_env=api_credentials, to_env=api_env, request=REGISTER_REQUEST,
+    request_again=REGISTER_AGAIN_REQUEST,
 )
 
 
@@ -137,8 +155,8 @@ class AgyWiring:
         "symlinks, so spawn gives a worktree real copies of them.",
         "An idle agy session can be woken by mail once its agent has run "
         "`agent-bus wake-register`, which it is asked to do when the session "
-        "starts. agy asks you to allow that command: allow it always, and it "
-        "stops asking.",
+        "starts, and again after agy restarts. agy asks you to allow that "
+        "command: allow it always, and it stops asking.",
     )
 
     def files(self, repo: Path) -> list[Path]:

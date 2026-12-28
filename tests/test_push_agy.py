@@ -22,6 +22,7 @@ THREAD = "c0ffee00-0000-4000-8000-000000000001"
 ENDPOINT = "127.0.0.1:41000"
 TOKEN = "test-csrf-token-value"
 AGENT_BUS = "/opt/agent-bus/bin/agent-bus"
+COMMAND = f"{AGENT_BUS} wake-register --client agy"
 
 
 @pytest.fixture
@@ -104,13 +105,27 @@ def _registered_and_idle(session) -> None:
     _hook(store, stop=True)
 
 
+def _run_hooks_in(session, proc) -> None:
+    session["monkeypatch"].setattr(procs, "ancestry", lambda pid=None: [proc])
+
+
+def _restart(session):
+    """End the client process and run the session's hooks in a new one."""
+    session["fake_procs"].kill(session["client"])
+    resumed = session["fake_procs"].proc("agy")  # `agy --continue`
+    _run_hooks_in(session, resumed)
+    return resumed
+
+
 # ----------------------------- the hook asks the agent ---------------------
 
 
 def test_the_first_model_call_asks_the_agent_to_register(agy_session):
     store = agy_session["store"]
     first = _injected(_hook(store, stop=False))
-    assert f"{AGENT_BUS} wake-register --client agy" in first
+    assert first == agy.REGISTER_REQUEST.format(command=COMMAND)
+    # the model would obey that over the request made after a restart
+    assert "never run it again" not in agy.REGISTER_REQUEST
 
     assert _hook(store, stop=False) == {"injectSteps": []}  # asked once
 
@@ -118,10 +133,13 @@ def test_the_first_model_call_asks_the_agent_to_register(agy_session):
 def test_a_session_in_a_new_client_process_is_asked_again(agy_session):
     store = agy_session["store"]
     _hook(store, stop=False)
-    resumed = agy_session["fake_procs"].proc("agy")
-    agy_session["monkeypatch"].setattr(procs, "ancestry", lambda pid=None: [resumed])
+    _restart(agy_session)
 
-    assert "wake-register" in _injected(_hook(store, stop=False))
+    again = _injected(_hook(store, stop=False))
+    assert again == agy.REGISTER_AGAIN_REQUEST.format(command=COMMAND)
+    assert "restarted" in again
+
+    assert _hook(store, stop=False) == {"injectSteps": []}  # once per process
 
 
 def test_mail_and_the_request_arrive_together(agy_session):
@@ -260,8 +278,7 @@ def test_an_unregistered_session_is_not_pushed_to_and_the_audit_says_why(agy_ses
 def test_credentials_from_an_earlier_client_process_are_not_used(agy_session):
     store = agy_session["store"]
     _registered_and_idle(agy_session)
-    resumed = agy_session["fake_procs"].proc("agy")  # `agy --continue`
-    agy_session["monkeypatch"].setattr(procs, "ancestry", lambda pid=None: [resumed])
+    _restart(agy_session)
     _hook(store, stop=False)
     _hook(store, stop=True)
 
@@ -269,6 +286,81 @@ def test_credentials_from_an_earlier_client_process_are_not_used(agy_session):
 
     assert _sent(agy_session["calls"], timeout=0.5) is None
     assert _wake_rows()[-1]["wake_status"] == "unregistered"
+
+
+def test_a_restarted_session_registers_again_and_is_woken(agy_session, bus_paths):
+    store = agy_session["store"]
+    _registered_and_idle(agy_session)
+    _restart(agy_session)
+
+    again = _injected(_hook(store, stop=False))
+    assert again == agy.REGISTER_AGAIN_REQUEST.format(command=COMMAND)
+    assert TOKEN not in again and ENDPOINT not in again
+    assert _register(store)[0] == 0
+    _hook(store, stop=True)
+    store.send_message(from_agent="peer/claude", to=AGY, body="wake up")
+
+    assert f"token={TOKEN}" in _sent(agy_session["calls"])
+    (row,) = _wake_rows()
+    assert row["wake_status"] == "fired:OK"
+    assert TOKEN not in json.dumps(row)
+    # all but what the stand-in agy, which was handed the token, wrote down
+    shared = [
+        p for p in bus_paths["root"].iterdir() if p.is_file() and p != agy_session["calls"]
+    ]
+    assert bus_paths["db"] in shared
+    for path in shared:
+        assert TOKEN.encode() not in path.read_bytes(), path.name
+
+
+def test_a_restarted_session_is_still_asked_when_its_old_record_was_deleted(agy_session):
+    store = agy_session["store"]
+    _registered_and_idle(agy_session)
+    resumed = _restart(agy_session)
+    # any conversation's request prunes the records of ended processes
+    push_credentials.request_once("another-conversation", agy_session["fake_procs"].proc("agy"))
+    assert not push_credentials._path(THREAD).exists()
+    _run_hooks_in(agy_session, resumed)
+
+    assert _injected(_hook(store, stop=False)) == agy.REGISTER_REQUEST.format(command=COMMAND)
+
+
+def test_a_first_request_from_an_unknown_process_does_not_count_as_a_restart(agy_session):
+    # the process table could not be read at the first hook
+    assert push_credentials.request_once(THREAD, None) == push_credentials.ASK_FIRST
+
+    known = agy_session["fake_procs"].proc("agy")
+    assert push_credentials.request_once(THREAD, known) == push_credentials.ASK_FIRST
+    assert push_credentials.request_once(THREAD, known) is None
+
+
+def test_registering_by_hand_moves_the_registration_from_a_running_process(agy_session):
+    _registered_and_idle(agy_session)
+    second = agy_session["fake_procs"].proc("agy")  # the first one still runs
+    assert push_credentials.request_once(THREAD, second) is None
+
+    push_credentials.register(THREAD, second, ENDPOINT, TOKEN)
+
+    assert push_credentials._load(push_credentials._path(THREAD)).owner == second
+
+
+def test_a_second_process_does_not_take_over_a_running_conversations_registration(
+    agy_session,
+):
+    store = agy_session["store"]
+    _registered_and_idle(agy_session)
+    second = agy_session["fake_procs"].proc("agy")  # the first one still runs
+    _run_hooks_in(agy_session, second)
+
+    assert _hook(store, stop=False) == {"injectSteps": []}
+
+    _run_hooks_in(agy_session, agy_session["client"])
+    _hook(store, stop=True)
+    assert push_credentials.for_route(_route(store)) is not None
+
+    store.send_message(from_agent="peer/claude", to=AGY, body="still yours?")
+
+    assert f"token={TOKEN}" in _sent(agy_session["calls"])
 
 
 def test_a_busy_session_is_pushed_to_once_per_model_call(agy_session):
@@ -293,7 +385,10 @@ def test_a_busy_session_is_pushed_to_once_per_model_call(agy_session):
 def test_registering_says_there_is_nothing_more_to_do(agy_session):
     store = agy_session["store"]
     _hook(store, stop=False)
-    assert "Nothing else to do" in _register(store)[1]
+    said = _register(store)[1]
+    assert "Nothing else to do" in said
+    assert "rest of this conversation" not in said
+    assert TOKEN not in said
 
 
 def test_records_of_ended_client_processes_are_deleted(agy_session):
